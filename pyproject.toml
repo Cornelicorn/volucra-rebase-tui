@@ -1,0 +1,48 @@
+[project]
+name = "volucra-rebase-tui"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Cornelius Hoffmann", email = "coding@volucra.de" }
+]
+requires-python = ">=3.13"
+dependencies = []
+
+[project.scripts]
+volucra-rebase-tui = "volucra_rebase_tui.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17.7",
+    "ty>=1.4.0",
+]
+
+[tool.ruff]
+line-length = 109
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors: PEP 8 style errors
+    "W",    # pycodestyle warnings: whitespace problems
+    "F",    # Pyflakes: unused imports and variables, undefined names
+    "I",    # isort: sorted, grouped imports
+    "B",    # flake8-bugbear: likely bugs, e.g. mutable default arguments
+    "UP",   # pyupgrade: modern syntax for Python 3.13, e.g. `list[int]`, not `List[int]`
+    "ANN",  # flake8-annotations: missing type annotations; ANN401 also flags `Any`
+    "SIM",  # flake8-simplify: code that can be written more simply
+    "RUF",  # Ruff's own rules, e.g. ambiguous Unicode characters, mutable class defaults
+    "PGH",  # pygrep-hooks: forbids bare `# type: ignore`; it must name the error
+    "PTH",  # flake8-use-pathlib: Path instead of os.path, which helps with the todo and state files
+    "RET",  # flake8-return: inconsistent or needless returns
+    "C4",   # flake8-comprehensions: simpler comprehensions
+    "PIE",  # flake8-pie: unnecessary code, such as a `pass` you don't need
+    "ARG",  # flake8-unused-arguments: parameters a function never uses
+    "N",    # pep8-naming: naming conventions
+    "PLE",  # Pylint errors
+    "PLW",  # Pylint warnings
+]
