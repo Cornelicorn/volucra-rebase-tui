@@ -3,6 +3,7 @@ import subprocess
 from pathlib import Path
 
 from .rebase_todo import format_todo, parse_todo
+from .terminal import Terminal, show_events
 
 
 def call_git_config(*args: str) -> str | None:
@@ -35,15 +36,31 @@ def get_abbreviation() -> bool:
     return call_git_config("--type=bool", "--get", "rebase.abbreviateCommands") == "true"
 
 
-def parse_args() -> argparse.Namespace:
+def get_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser("volucra-rebase-tui")
-    parser.add_argument("todo_file", type=Path)
-    return parser.parse_args()
+    parser.add_argument("todo_file", type=Path, nargs="?")
+    parser.add_argument(
+        "--debug-input",
+        action="store_true",
+        help="Instead of running the app, display keyboard and mouse input as they were interpreted",
+    )
+    return parser
 
 
 def main() -> int:
-    args = parse_args()
-    todo_file: Path = args.todo_file
+    parser = get_parser()
+    args = parser.parse_args()
+
+    if args.debug_input:
+        with Terminal() as terminal:
+            show_events(terminal)
+        return 0
+
+    todo_file: Path | None = args.todo_file
+    if todo_file is None:
+        parser.error("todo_file is required")
+    if not todo_file.is_file():
+        parser.error(f"{todo_file} is not a file")
 
     text = todo_file.read_text(encoding="utf-8", errors="surrogateescape")
     todo_file.write_text(

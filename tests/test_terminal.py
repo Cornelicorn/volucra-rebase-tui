@@ -1,0 +1,250 @@
+import curses
+import unittest
+from typing import cast
+from unittest.mock import patch
+
+from volucra_rebase_tui.terminal import (
+    MIDDLE_PRESS_BIT,
+    MIDDLE_RELEASE_BIT,
+    MOVE_BIT,
+    PRESS_BIT,
+    RELEASE_BIT,
+    RIGHT_PRESS_BIT,
+    RIGHT_RELEASE_BIT,
+    WHEEL_DOWN_BIT,
+    WHEEL_UP_BIT,
+    Key,
+    Mouse,
+    MouseKind,
+    Resize,
+    Terminal,
+    Unknown,
+    key_from_char,
+    key_from_name,
+    mouse_from_state,
+    mouse_supported,
+)
+
+# curses gives modified keys their codes at runtime, so these stand in for them
+ALT_UP_CODE = 600
+CTRL_UP_CODE = 601
+KEY_NAMES = {curses.KEY_UP: b"KEY_UP", ALT_UP_CODE: b"kUP3", CTRL_UP_CODE: b"kUP5"}
+
+# What tmux sent with TERM=screen-256color, where curses doesn't decode them
+TMUX_SEQUENCES = {
+    "\x1b[1;2A": "shift+up",
+    "\x1b[1;2B": "shift+down",
+    "\x1b[1;3A": "alt+up",
+    "\x1b[1;3B": "alt+down",
+    "\x1b[1;3H": "alt+home",
+    "\x1b[1;3F": "alt+end",
+}
+
+
+class FakeScreen:
+    """Stands in for the curses window and hands out queued input."""
+
+    def __init__(self, inputs: list[str | int]) -> None:
+        self.inputs = inputs
+        self.no_wait = False
+
+    def nodelay(self, flag: bool) -> None:
+        self.no_wait = flag
+
+    def get_wch(self) -> str | int:
+        if self.inputs:
+            return self.inputs.pop(0)
+        if self.no_wait:
+            raise curses.error("no input")
+        raise AssertionError("the read would wait for the next key press")
+
+
+def terminal_with(*inputs: str | int) -> tuple[Terminal, FakeScreen]:
+    """A terminal whose screen hands out inputs, with strings split into characters."""
+    queue: list[str | int] = []
+    for item in inputs:
+        if isinstance(item, str):
+            queue.extend(item)
+        else:
+            queue.append(item)
+    screen = FakeScreen(queue)
+    terminal = Terminal()
+    terminal._screen = cast("curses.window", screen)
+    return terminal, screen
+
+
+class KeyFromCharTest(unittest.TestCase):
+    def test_named_characters(self) -> None:
+        cases = {
+            "\x1b": "esc",
+            "\n": "enter",
+            "\r": "enter",
+            "\x03": "ctrl+c",
+            "\x19": "ctrl+y",
+            "\x1a": "ctrl+z",
+        }
+        for char, name in cases.items():
+            with self.subTest(char=char):
+                self.assertEqual(key_from_char(char), Key(name))
+
+    def test_printable_characters_are_their_own_key(self) -> None:
+        for char in ["p", "C", "[", "}", " ", "?", "ä"]:
+            with self.subTest(char=char):
+                self.assertEqual(key_from_char(char), Key(char))
+
+    def test_other_control_characters_have_no_key(self) -> None:
+        for char in ["\x00", "\x01", "\t", "\x7f"]:
+            with self.subTest(char=char):
+                self.assertIsNone(key_from_char(char))
+
+
+class KeyFromNameTest(unittest.TestCase):
+    def test_plain_keys(self) -> None:
+        cases = {
+            "KEY_UP": "up",
+            "KEY_DOWN": "down",
+            "KEY_LEFT": "left",
+            "KEY_RIGHT": "right",
+            "KEY_HOME": "home",
+            "KEY_END": "end",
+            "KEY_PPAGE": "pageup",
+            "KEY_NPAGE": "pagedown",
+            "KEY_ENTER": "enter",
+        }
+        for name, key in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(key_from_name(name), Key(key))
+
+    def test_shift_arrows_under_both_names(self) -> None:
+        cases = {"KEY_SR": "shift+up", "kUP": "shift+up", "KEY_SF": "shift+down", "kDN": "shift+down"}
+        for name, key in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(key_from_name(name), Key(key))
+
+    def test_alt_keys(self) -> None:
+        cases = {"kUP3": "alt+up", "kDN3": "alt+down", "kHOM3": "alt+home", "kEND3": "alt+end"}
+        for name, key in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(key_from_name(name), Key(key))
+
+    def test_keys_without_binding(self) -> None:
+        for name in ["kUP5", "kRIT3", "KEY_F(1)", ""]:
+            with self.subTest(name=name):
+                self.assertIsNone(key_from_name(name))
+
+
+class MouseFromStateTest(unittest.TestCase):
+    def test_each_bit(self) -> None:
+        cases = {
+            PRESS_BIT: MouseKind.PRESS,
+            RELEASE_BIT: MouseKind.RELEASE,
+            MIDDLE_PRESS_BIT: MouseKind.MIDDLE_PRESS,
+            MIDDLE_RELEASE_BIT: MouseKind.MIDDLE_RELEASE,
+            RIGHT_PRESS_BIT: MouseKind.RIGHT_PRESS,
+            RIGHT_RELEASE_BIT: MouseKind.RIGHT_RELEASE,
+            MOVE_BIT: MouseKind.MOVE,
+            WHEEL_UP_BIT: MouseKind.WHEEL_UP,
+        }
+        for bit, kind in cases.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(mouse_from_state(bit, 5, 10), Mouse(kind, row=5, column=10))
+
+    @unittest.skipUnless(mouse_supported(), "this curses has no wheel-down bit")
+    def test_wheel_down(self) -> None:
+        self.assertEqual(mouse_from_state(WHEEL_DOWN_BIT, 5, 10), Mouse(MouseKind.WHEEL_DOWN, 5, 10))
+
+    def test_move_with_button_held_is_a_move(self) -> None:
+        for bit in [PRESS_BIT, MIDDLE_PRESS_BIT, RIGHT_PRESS_BIT]:
+            with self.subTest(bit=hex(bit)):
+                self.assertEqual(mouse_from_state(bit | MOVE_BIT, 5, 10), Mouse(MouseKind.MOVE, 5, 10))
+
+    def test_other_states_have_no_event(self) -> None:
+        for state in [0, curses.BUTTON1_CLICKED, curses.BUTTON2_CLICKED, curses.BUTTON3_DOUBLE_CLICKED]:
+            with self.subTest(state=hex(state)):
+                self.assertIsNone(mouse_from_state(state, 5, 10))
+
+
+class ReadEventTest(unittest.TestCase):
+    def setUp(self) -> None:
+        # keyname() needs a started curses, so a lookup in KEY_NAMES takes its place
+        self.enterContext(patch.object(curses, "keyname", side_effect=KEY_NAMES.__getitem__))
+
+    def test_character(self) -> None:
+        terminal, _ = terminal_with("p")
+        self.assertEqual(terminal.read_event(), Key("p"))
+
+    def test_character_without_key(self) -> None:
+        terminal, _ = terminal_with("\x01")
+        self.assertEqual(terminal.read_event(), Unknown(repr("\x01")))
+
+    def test_key_codes_are_matched_by_name(self) -> None:
+        terminal, _ = terminal_with(curses.KEY_UP, ALT_UP_CODE)
+        self.assertEqual(terminal.read_event(), Key("up"))
+        self.assertEqual(terminal.read_event(), Key("alt+up"))
+
+    def test_key_code_without_key_shows_its_name(self) -> None:
+        terminal, _ = terminal_with(CTRL_UP_CODE)
+        self.assertEqual(terminal.read_event(), Unknown("kUP5"))
+
+    def test_resize(self) -> None:
+        terminal, _ = terminal_with(curses.KEY_RESIZE)
+        self.assertEqual(terminal.read_event(), Resize())
+
+
+class ReadMouseTest(unittest.TestCase):
+    def test_event_at_row_and_column(self) -> None:
+        terminal, _ = terminal_with(curses.KEY_MOUSE)
+        # getmouse() gives (id, x, y, z, button state), where x is the column
+        with patch.object(curses, "getmouse", return_value=(0, 10, 5, 0, PRESS_BIT)):
+            self.assertEqual(terminal.read_event(), Mouse(MouseKind.PRESS, row=5, column=10))
+
+    def test_state_without_event(self) -> None:
+        terminal, _ = terminal_with(curses.KEY_MOUSE)
+        state = curses.BUTTON1_CLICKED
+        with patch.object(curses, "getmouse", return_value=(0, 10, 5, 0, state)):
+            self.assertEqual(terminal.read_event(), Unknown(hex(state)))
+
+    def test_incomplete_mouse_input(self) -> None:
+        terminal, _ = terminal_with(curses.KEY_MOUSE)
+        with patch.object(curses, "getmouse", side_effect=curses.error):
+            self.assertIsInstance(terminal.read_event(), Unknown)
+
+
+class EscapeTest(unittest.TestCase):
+    def test_esc_alone(self) -> None:
+        terminal, _ = terminal_with("\x1b")
+        self.assertEqual(terminal.read_event(), Key("esc"))
+
+    def test_sequences_curses_leaves_undecoded(self) -> None:
+        for sequence, name in TMUX_SEQUENCES.items():
+            with self.subTest(key=name):
+                terminal, _ = terminal_with(sequence)
+                self.assertEqual(terminal.read_event(), Key(name))
+
+    def test_unknown_sequence_is_swallowed_whole(self) -> None:
+        # Ctrl+Up in tmux, none of its characters may act as a key
+        terminal, _ = terminal_with("\x1b[1;5A", "q")
+        self.assertEqual(terminal.read_event(), Unknown("\x1b[1;5A"))
+        self.assertEqual(terminal.read_event(), Key("q"))
+
+    def test_sequence_ends_at_its_final_character(self) -> None:
+        for sequence in ["\x1b[3~", "\x1bOP", "\x1b[<0;10;5M"]:
+            with self.subTest(sequence=sequence):
+                terminal, _ = terminal_with(sequence, "[")
+                self.assertEqual(terminal.read_event(), Unknown(sequence))
+                self.assertEqual(terminal.read_event(), Key("["))
+
+    def test_alt_and_a_letter_does_not_wait(self) -> None:
+        terminal, _ = terminal_with("\x1bp")
+        self.assertEqual(terminal.read_event(), Unknown("\x1bp"))
+
+    def test_reads_wait_again_afterwards(self) -> None:
+        for inputs in ["\x1b", "\x1b[1;5A", "\x1b[1;3A"]:
+            with self.subTest(inputs=inputs):
+                terminal, screen = terminal_with(inputs)
+                terminal.read_event()
+                self.assertFalse(screen.no_wait)
+
+
+if __name__ == "__main__":
+    unittest.main()
