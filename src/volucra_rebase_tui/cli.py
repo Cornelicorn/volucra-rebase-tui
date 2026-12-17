@@ -2,16 +2,18 @@ import argparse
 import subprocess
 from pathlib import Path
 
+from .model import State
 from .rebase_todo import format_todo, parse_todo
-from .terminal import Terminal, show_events
+from .terminal import Terminal, attach_tty, show_events
+from .ui import Base, run
 
 
-def call_git_config(*args: str) -> str | None:
+def call_git(*args: str) -> str | None:
+    """Call git with args"""
     try:
         return subprocess.run(
             [
                 "git",
-                "config",
                 *args,
             ],
             check=True,
@@ -22,7 +24,13 @@ def call_git_config(*args: str) -> str | None:
         return None
 
 
+def call_git_config(*args: str) -> str | None:
+    """Call git config with args"""
+    return call_git("config", *args)
+
+
 def get_comment_string() -> str:
+    """Get the string configured for comments in git"""
     for setting in ("core.commentString", "core.commentChar"):
         value = call_git_config("--get", setting)
         if value and value.strip():
@@ -33,7 +41,39 @@ def get_comment_string() -> str:
 
 
 def get_abbreviation() -> bool:
+    """Get config value rebase.abbreviateCommands"""
     return call_git_config("--type=bool", "--get", "rebase.abbreviateCommands") == "true"
+
+
+def git_log(commit: str) -> tuple[str, str] | None:
+    """Fetch hash and subject for a single commit"""
+    git_output = call_git("log", "--max-count=1", "--format=%H %s", commit)
+    if git_output is None:
+        return None
+    commit, _, subject = git_output.partition(" ")
+    return commit, subject
+
+
+def get_base(todo_file: Path) -> Base | None:
+    """Get the base commit that todo_file will base on"""
+    rebase_dir = todo_file.parent
+    done = rebase_dir / "done"
+    squash_onto = rebase_dir / "squash-onto"
+    onto = rebase_dir / "onto"
+    if done.exists():
+        label = "HEAD"
+        rev = "HEAD"
+    elif squash_onto.exists():
+        return None
+    elif onto.exists():
+        label = "onto"
+        rev = onto.read_text().strip()
+    else:
+        return None
+    commit_info = git_log(rev)
+    if commit_info is None:
+        return None
+    return Base(label, *commit_info)
 
 
 def get_parser() -> argparse.ArgumentParser:
@@ -51,6 +91,11 @@ def main() -> int:
     parser = get_parser()
     args = parser.parse_args()
 
+    try:
+        attach_tty()
+    except OSError as e:
+        parser.exit(1, f"volucra-rebase-tui needs a terminal: {e}\n")
+
     if args.debug_input:
         with Terminal() as terminal:
             show_events(terminal)
@@ -63,8 +108,15 @@ def main() -> int:
         parser.error(f"{todo_file} is not a file")
 
     text = todo_file.read_text(encoding="utf-8", errors="surrogateescape")
+    todo = parse_todo(text, get_comment_string())
+    abbreviate = get_abbreviation()
+    base = get_base(todo_file)
+    with Terminal() as terminal:
+        result = run(terminal, State.from_todo(todo), base)
+    if result is None:
+        return 1
     todo_file.write_text(
-        format_todo(parse_todo(text, get_comment_string()), get_abbreviation()),
+        format_todo(result.to_todo(), abbreviate),
         encoding="utf-8",
         errors="surrogateescape",
     )

@@ -1,7 +1,8 @@
 import curses
+import os
 import unittest
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from volucra_rebase_tui.terminal import (
     MIDDLE_PRESS_BIT,
@@ -19,6 +20,7 @@ from volucra_rebase_tui.terminal import (
     Resize,
     Terminal,
     Unknown,
+    attach_tty,
     key_from_char,
     key_from_name,
     mouse_from_state,
@@ -244,6 +246,44 @@ class EscapeTest(unittest.TestCase):
                 terminal, screen = terminal_with(inputs)
                 terminal.read_event()
                 self.assertFalse(screen.no_wait)
+
+
+class AttachTtyTest(unittest.TestCase):
+    TTY = 7
+
+    def attach(self, terminals: set[int]) -> tuple[Mock, Mock, Mock]:
+        """Run attach_tty where only the descriptors in terminals are terminals; return open, dup2, close."""
+        with (
+            patch("os.isatty", side_effect=lambda fd: fd in terminals),
+            patch("os.open", return_value=self.TTY) as open_,
+            patch("os.dup2") as dup2,
+            patch("os.close") as close,
+        ):
+            attach_tty()
+        return open_, dup2, close
+
+    def test_leaves_terminals_alone(self) -> None:
+        open_, dup2, _ = self.attach({0, 1})
+        open_.assert_not_called()
+        dup2.assert_not_called()
+
+    def test_connects_what_is_not_a_terminal(self) -> None:
+        for terminals, fd in (({1}, 0), ({0}, 1), (set(), 0), (set(), 1)):
+            with self.subTest(terminals=terminals, fd=fd):
+                open_, dup2, close = self.attach(terminals)
+                path, flags = open_.call_args.args
+                self.assertEqual(path, "/dev/tty")
+                self.assertEqual(flags & os.O_ACCMODE, os.O_RDWR)
+                dup2.assert_any_call(self.TTY, fd)
+                close.assert_called_once_with(self.TTY)
+
+    def test_without_a_terminal_the_error_reaches_the_caller(self) -> None:
+        with (
+            patch("os.isatty", return_value=False),
+            patch("os.open", side_effect=OSError(6, "Device not configured")),
+            self.assertRaises(OSError),
+        ):
+            attach_tty()
 
 
 if __name__ == "__main__":

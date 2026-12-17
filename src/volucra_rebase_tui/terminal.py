@@ -1,4 +1,5 @@
 import curses
+import os
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
@@ -164,6 +165,16 @@ def mouse_from_state(button_state: int, row: int, column: int) -> Mouse | None:
     if button_state & WHEEL_DOWN_BIT:
         return Mouse(MouseKind.WHEEL_DOWN, row, column)
     return None
+
+
+def attach_tty() -> None:
+    """Connect stdin and stdout to the terminal if they aren't connected to one"""
+    if os.isatty(0) and os.isatty(1):
+        return
+    tty = os.open("/dev/tty", os.O_RDWR)
+    os.dup2(tty, 0)
+    os.dup2(tty, 1)
+    os.close(tty)
 
 
 class Terminal:
