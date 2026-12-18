@@ -234,16 +234,14 @@ def move_to_bottom(state: State) -> State:
 
 
 def drag_to(state: State, line_id: int, index: int) -> State:
-    """Drop the line with line_id, or the selection it belongs to, before screen position index."""
+    """Move the line with line_id, or the selection it belongs to, so that line_id lands at index."""
     if line_id in state.selection:
         moving = state.targets
     else:
         moving = [line_id]
         state = highlight(state, line_id)
-    # index counts all lines
-    # _place counts only the lines that stay.
-    rest_index = len([line for line in state.lines[:index] if line.id not in moving])
-    return dataclasses.replace(state, lines=_place(state.lines, moving, rest_index))
+    # The moving lines above line_id go above index
+    return dataclasses.replace(state, lines=_place(state.lines, moving, index - moving.index(line_id)))
 
 
 def set_action(state: State, action: Action) -> State:

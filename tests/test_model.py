@@ -356,27 +356,34 @@ class DragTest(unittest.TestCase):
     def test_selected_line_takes_the_selection(self) -> None:
         state = make_state(*ABCDE, selection=[1, 3])
         self.assertEqual(
-            lines_of(model.drag_to(state, 1, 5)), ["pick a", "pick c", "pick e", "pick b", "pick d"]
-        )
-        self.assertEqual(
-            lines_of(model.drag_to(state, 1, 3)), ["pick a", "pick c", "pick b", "pick d", "pick e"]
+            lines_of(model.drag_to(state, 1, 3)), ["pick a", "pick c", "pick e", "pick b", "pick d"]
         )
 
     def test_selected_line_keeps_highlight(self) -> None:
         state = model.drag_to(make_state(*ABCDE, at=0, selection=[1, 3]), 3, 5)
         self.assertEqual(state.highlight, 0)
 
-    def test_index_counts_positions_before_the_drag(self) -> None:
+    def test_line_lands_at_index(self) -> None:
         state = make_state(*ABCDE)
-        self.assertEqual(
-            lines_of(model.drag_to(state, 0, 2)), ["pick b", "pick a", "pick c", "pick d", "pick e"]
-        )
-        self.assertEqual(
-            lines_of(model.drag_to(state, 0, 5)), ["pick b", "pick c", "pick d", "pick e", "pick a"]
-        )
-        self.assertEqual(
-            lines_of(model.drag_to(state, 3, 1)), ["pick a", "pick d", "pick b", "pick c", "pick e"]
-        )
+        cases = {
+            (0, 2): ["pick b", "pick c", "pick a", "pick d", "pick e"],
+            (0, 4): ["pick b", "pick c", "pick d", "pick e", "pick a"],
+            (3, 1): ["pick a", "pick d", "pick b", "pick c", "pick e"],
+        }
+        for (line_id, index), expected in cases.items():
+            with self.subTest(line_id=line_id, index=index):
+                self.assertEqual(lines_of(model.drag_to(state, line_id, index)), expected)
+
+    def test_grabbed_line_of_a_selection_lands_at_index(self) -> None:
+        cases = {
+            ((1, 3), 3, 3): ["pick a", "pick c", "pick b", "pick d", "pick e"],
+            ((1, 3), 3, 1): ["pick b", "pick d", "pick a", "pick c", "pick e"],
+            ((0, 2, 4), 2, 2): ["pick b", "pick a", "pick c", "pick e", "pick d"],
+        }
+        for (selection, line_id, index), expected in cases.items():
+            with self.subTest(selection=selection, line_id=line_id, index=index):
+                state = make_state(*ABCDE, selection=selection)
+                self.assertEqual(lines_of(model.drag_to(state, line_id, index)), expected)
 
     def test_drop_past_the_ends_stays_in_the_list(self) -> None:
         state = make_state(*ABCDE, at=2)
@@ -388,10 +395,21 @@ class DragTest(unittest.TestCase):
             with self.subTest(index=index):
                 self.assertEqual(lines_of(model.drag_to(state, 3, index)), d_on_top)
 
+    def test_selection_stays_whole_past_the_ends(self) -> None:
+        state = make_state(*ABCDE, selection=[1, 3])
+        self.assertEqual(
+            lines_of(model.drag_to(state, 3, 0)), ["pick b", "pick d", "pick a", "pick c", "pick e"]
+        )
+        self.assertEqual(
+            lines_of(model.drag_to(state, 1, 99)), ["pick a", "pick c", "pick e", "pick b", "pick d"]
+        )
+
     def test_drop_on_own_place(self) -> None:
-        state = make_state(*ABCDE, at=2)
-        self.assertEqual(lines_of(model.drag_to(state, 2, 2)), list(ABCDE))
-        self.assertEqual(lines_of(model.drag_to(state, 2, 3)), list(ABCDE))
+        self.assertEqual(lines_of(model.drag_to(make_state(*ABCDE, at=2), 2, 2)), list(ABCDE))
+        selected = make_state(*ABCDE, selection=[1, 2])
+        for line_id, index in ((1, 1), (2, 2)):
+            with self.subTest(line_id=line_id):
+                self.assertEqual(lines_of(model.drag_to(selected, line_id, index)), list(ABCDE))
 
 
 class ActionTest(unittest.TestCase):
