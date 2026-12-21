@@ -1,5 +1,6 @@
 import curses
-from collections.abc import Callable
+import os
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from time import monotonic
 from typing import assert_never
@@ -57,6 +58,7 @@ SELECTION_MARK = "\N{LEFT HALF BLOCK}"
 SEPARATOR = "\N{MIDDLE DOT}"
 UP_ARROW = "\N{UPWARDS ARROW}"
 DOWN_ARROW = "\N{DOWNWARDS ARROW}"
+RIGHT_ARROW = "\N{RIGHTWARDS ARROW}"
 
 # Milliseconds between two steps of auto-scroll during a drag
 SCROLL_INTERVAL = 50
@@ -118,6 +120,7 @@ HELP: list[tuple[str, str]] = [
     ("Ctrl+Z / Esc", "In a message prompt, step back / cancel"),
     ("d", "Set drop, or delete a line that isn't a commit"),
     ("b", "Insert a break after the highlighted line"),
+    (f"Enter, {RIGHT_ARROW}", "Show the highlighted commit with git show"),
     ("Ctrl+Z / Ctrl+Y", "Undo / redo"),
     ("?", "Show this help"),
     ("q", "Write the todo list and start the rebase"),
@@ -214,6 +217,19 @@ def drop_position(offset: int, row: int, rows: int) -> int:
     """Where a dragged line lands with the pointer at row"""
     # Below the list rows, the line stays on the last one
     return offset + min(row, rows - 1)
+
+
+def highlighted_line(state: State) -> TodoLine | None:
+    """The todo line under the highlight of state, or None without a highlight"""
+    if state.highlight is None:
+        return None
+    return state.lines[state.index_of(state.highlight)].todo
+
+
+def pager_environment(environment: Mapping[str, str]) -> dict[str, str]:
+    """environment for git show, so that less waits for q even when the commit fits on the screen"""
+    # Without LESS, git sets it to FRX, and F quits less at once when the output fits
+    return {"LESS": "R", **environment}
 
 
 def line_at(state: State, offset: int, rows: int, row: int) -> int | None:
@@ -455,6 +471,10 @@ def run(terminal: Terminal, state: State, base: Base | None) -> State | None:
                 history.undo()
             case Key("ctrl+y"):
                 history.redo()
+            case Key("enter") | Key("right"):
+                todo = highlighted_line(state)
+                if isinstance(todo, CommitLine):
+                    terminal.run_program(["git", "show", todo.commit], pager_environment(os.environ))
             case Key(name) if name in COMMANDS:
                 history.apply(COMMANDS[name](state))
             case Key(name) if name in MESSAGE_KEYS:

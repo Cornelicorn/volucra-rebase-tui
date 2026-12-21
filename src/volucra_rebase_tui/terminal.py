@@ -1,9 +1,12 @@
 import curses
 import os
+import signal
+import subprocess
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
-from types import TracebackType
+from types import FrameType, TracebackType
 from typing import Self
 
 # How long curses waits after Esc for the rest of an escape sequence, in milliseconds
@@ -182,6 +185,10 @@ def attach_tty() -> None:
     os.close(tty)
 
 
+def _ignore_signal(_signal: int, _frame: FrameType | None) -> None:
+    """Handle a signal by doing nothing"""
+
+
 class Terminal:
     """The terminal in curses mode, for use in a with statement"""
 
@@ -232,6 +239,29 @@ class Terminal:
         if self._screen is None:
             raise RuntimeError("No screen initialized")
         return self._screen
+
+    def run_program(self, args: Sequence[str], env: Mapping[str, str] | None = None) -> int:
+        """Run a program that uses the terminal while curses is paused, and return its exit status"""
+        if self._mouse:
+            print(XTERM_MOUSE_WITH_KEY_DISABLE, end="", flush=True)
+        curses.def_prog_mode()
+        curses.endwin()
+        # Ctrl+C in the program reaches the tool too, which should keep running. Unlike SIG_IGN,
+        # a handler isn't passed on to the program.
+        handler = signal.signal(signal.SIGINT, _ignore_signal)
+        try:
+            return subprocess.run(args, env=env, check=False).returncode
+        except OSError:
+            # Like a shell when it can't find the command
+            return 127
+        finally:
+            signal.signal(signal.SIGINT, handler)
+            curses.reset_prog_mode()
+            # The program may have drawn over the screen
+            self.screen.clearok(True)
+            self.screen.refresh()
+            if self._mouse:
+                print(XTERM_MOUSE_WITH_KEY_ENABLE, end="", flush=True)
 
     def read_event(self, timeout: int | None = None) -> Event:
         """Wait for the next event, or for timeout milliseconds if given"""

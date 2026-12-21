@@ -1,6 +1,11 @@
 import curses
+import io
 import os
+import signal
+import subprocess
 import unittest
+from contextlib import redirect_stdout
+from functools import partial
 from typing import cast
 from unittest.mock import Mock, patch
 
@@ -14,6 +19,8 @@ from volucra_rebase_tui.terminal import (
     RIGHT_RELEASE_BIT,
     WHEEL_DOWN_BIT,
     WHEEL_UP_BIT,
+    XTERM_MOUSE_WITH_KEY_DISABLE,
+    XTERM_MOUSE_WITH_KEY_ENABLE,
     Key,
     Mouse,
     MouseKind,
@@ -321,6 +328,91 @@ class AttachTtyTest(unittest.TestCase):
             self.assertRaises(OSError),
         ):
             attach_tty()
+
+
+class RecordingScreen(FakeScreen):
+    """A fake screen that adds the calls that matter for running programs to calls."""
+
+    def __init__(self, calls: list[str]) -> None:
+        super().__init__([])
+        self.calls = calls
+
+    def clearok(self, flag: bool) -> None:
+        self.calls.append(f"clearok {flag}")
+
+    def refresh(self) -> None:
+        self.calls.append("refresh")
+
+
+class RecordingStream(io.StringIO):
+    """A stdout that adds what is written to it to calls."""
+
+    def __init__(self, calls: list[str]) -> None:
+        super().__init__()
+        self.calls = calls
+
+    def write(self, text: str) -> int:
+        if text:
+            self.calls.append(f"write {text!r}")
+        return len(text)
+
+
+class RunProgramTest(unittest.TestCase):
+    # The calls while a program runs
+    PAUSED = ("def_prog_mode", "endwin", "run", "reset_prog_mode", "clearok True", "refresh")
+
+    def setUp(self) -> None:
+        self.calls: list[str] = []
+        for name in ("def_prog_mode", "endwin", "reset_prog_mode"):
+            self.enterContext(patch.object(curses, name, side_effect=partial(self.calls.append, name)))
+        self.enterContext(redirect_stdout(RecordingStream(self.calls)))
+        self.terminal = Terminal()
+        self.terminal._screen = cast("curses.window", RecordingScreen(self.calls))
+
+    def run_program(self, side_effect: object) -> tuple[int, Mock]:
+        """What run_program returns while subprocess.run does side_effect, and the mock of subprocess.run."""
+        with patch("subprocess.run", side_effect=side_effect) as run:
+            return self.terminal.run_program(["git", "show", "abc"], {"LESS": "R"}), run
+
+    def program(self, *_args: object, **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        """Stands in for subprocess.run: a program that exits with status 3."""
+        self.calls.append("run")
+        return subprocess.CompletedProcess(["git"], 3)
+
+    def test_curses_pauses_while_the_program_runs(self) -> None:
+        status, run = self.run_program(self.program)
+        self.assertEqual(status, 3)
+        self.assertEqual(self.calls, [*self.PAUSED])
+        run.assert_called_once_with(["git", "show", "abc"], env={"LESS": "R"}, check=False)
+
+    def test_mouse_reporting_pauses_too(self) -> None:
+        self.terminal._mouse = True
+        self.run_program(self.program)
+        disable, enable = f"write {XTERM_MOUSE_WITH_KEY_DISABLE!r}", f"write {XTERM_MOUSE_WITH_KEY_ENABLE!r}"
+        self.assertEqual(self.calls, [disable, *self.PAUSED, enable])
+
+    def test_ctrl_c_in_the_program_leaves_the_tool_running(self) -> None:
+        handler = signal.getsignal(signal.SIGINT)
+
+        def interrupted(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            signal.raise_signal(signal.SIGINT)
+            return self.program()
+
+        status, _ = self.run_program(interrupted)
+        self.assertEqual(status, 3)
+        self.assertEqual(signal.getsignal(signal.SIGINT), handler)
+
+    def test_program_that_does_not_exist_exits_with_127(self) -> None:
+        status, _ = self.run_program(FileNotFoundError(2, "No such file or directory"))
+        self.assertEqual(status, 127)
+        self.assertEqual(self.calls, [name for name in self.PAUSED if name != "run"])
+
+    def test_curses_returns_after_an_error(self) -> None:
+        handler = signal.getsignal(signal.SIGINT)
+        with self.assertRaises(RuntimeError):
+            self.run_program(RuntimeError("the program failed"))
+        self.assertEqual(self.calls, [name for name in self.PAUSED if name != "run"])
+        self.assertEqual(signal.getsignal(signal.SIGINT), handler)
 
 
 if __name__ == "__main__":

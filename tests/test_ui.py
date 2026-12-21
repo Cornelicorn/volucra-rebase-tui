@@ -1,7 +1,8 @@
 import curses
 import dataclasses
+import os
 import unittest
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import cast
 from unittest.mock import patch
@@ -31,6 +32,7 @@ from volucra_rebase_tui.ui import (
     autoscroll_offset,
     drop_position,
     line_at,
+    pager_environment,
     row_text,
     run,
     scroll_offset,
@@ -170,7 +172,8 @@ class FakeTerminal:
     """Stands in for the terminal: hands out queued events and keeps what the screen showed before each.
 
     It also keeps the timeout of each read. Queue the event for an expired timeout like any other.
-    Its clock stands still except for queued pauses.
+    Its clock stands still except for queued pauses. Programs don't run; it keeps their arguments and
+    environments instead.
     """
 
     def __init__(self, events: Sequence[Event | Size | Pause], height: int, width: int) -> None:
@@ -179,6 +182,13 @@ class FakeTerminal:
         self.seen: list[Shown] = []
         self.timeouts: list[int | None] = []
         self.clock = 0.0
+        self.programs: list[list[str]] = []
+        self.environments: list[Mapping[str, str] | None] = []
+
+    def run_program(self, args: Sequence[str], env: Mapping[str, str] | None = None) -> int:
+        self.programs.append(list(args))
+        self.environments.append(env)
+        return 0
 
     def read_event(self, timeout: int | None = None) -> Event:
         self.seen.append(self.screen.shown())
@@ -406,6 +416,41 @@ class KeyBindingTest(UiTestCase):
         start = commits(6, at=2)
         result, _ = run_with(start, Key("w"), Unknown("\x1b[99~"), Key("q"))
         self.assertEqual(result, start)
+
+
+class GitShowTest(UiTestCase):
+    def test_enter_and_right_show_the_highlighted_commit_in_the_pager(self) -> None:
+        for name in ("enter", "right"):
+            with self.subTest(key=name):
+                start = commits(6, at=2)
+                result, terminal = run_with(start, Key(name), Key("q"))
+                self.assertEqual(terminal.programs, [["git", "show", "0000002abcdef"]])
+                self.assertEqual(result, start)
+
+    def test_less_waits_for_q_even_for_a_short_commit(self) -> None:
+        with patch.dict(os.environ, {"PATH": "/bin"}, clear=True):
+            _, terminal = run_with(commits(6, at=2), Key("enter"), Key("q"))
+        self.assertEqual(terminal.environments, [{"PATH": "/bin", "LESS": "R"}])
+
+    def test_lines_that_are_not_commits_and_an_empty_list_show_nothing(self) -> None:
+        for texts in (["break", "pick 1111111 subject"], []):
+            with self.subTest(texts=texts):
+                _, terminal = run_with(make_state(texts), Key("enter"), Key("right"), Key("a"), Key("y"))
+                self.assertEqual(terminal.programs, [])
+
+    def test_nothing_is_shown_during_a_drag_or_in_a_message_prompt(self) -> None:
+        drag = [press(0), move(2), Key("enter"), Key("right"), release(2)]
+        prompt = [Key("C"), Key("right"), Key("enter")]
+        _, terminal = run_with(commits(6, selection={1, 2}), *drag, *prompt, Key("q"))
+        self.assertEqual(terminal.programs, [])
+
+
+class PagerEnvironmentTest(unittest.TestCase):
+    def test_less_waits_for_q_unless_less_is_set(self) -> None:
+        self.assertEqual(pager_environment({"PATH": "/bin"}), {"PATH": "/bin", "LESS": "R"})
+
+    def test_own_less_options_stay(self) -> None:
+        self.assertEqual(pager_environment({"LESS": "-FX"}), {"LESS": "-FX"})
 
 
 class QuitAndAbortTest(UiTestCase):
