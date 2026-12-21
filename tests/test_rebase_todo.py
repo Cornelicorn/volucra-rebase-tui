@@ -10,6 +10,7 @@ from volucra_rebase_tui.rebase_todo import (
     TodoLine,
     UnknownLine,
     format_todo,
+    parse_help,
     parse_line,
     parse_todo,
 )
@@ -384,6 +385,40 @@ class TodoFileTest(unittest.TestCase):
                 CommitLine(Action.PICK, CommitHash("def456"), "# Two"),
             ],
         )
+
+
+class ParseHelpTest(unittest.TestCase):
+    def test_git_help_after_the_list(self) -> None:
+        _, _, git_help = GIT_TODO.partition("\n\n")
+        self.assertTrue(git_help.startswith("# Rebase 46cef12 onto f212809"))
+        self.assertEqual(parse_help(GIT_TODO, "#"), git_help)
+
+    def test_comments_in_the_list_are_not_help(self) -> None:
+        text = (
+            "# pick abc123 Commented out\npick def456 Kept\n# pick 789abc Also commented out\n\n# Help\n#\n"
+        )
+        self.assertEqual(parse_help(text, "#"), "# Help\n#\n")
+
+    def test_comments_before_the_end_are_not_help(self) -> None:
+        self.assertEqual(parse_help("# Help\n\npick abc123 First\n", "#"), "")
+
+    def test_no_help(self) -> None:
+        self.assertEqual(parse_help(GIT_TODO_REBASE_MERGES, "#"), "")
+        self.assertEqual(parse_help("", "#"), "")
+
+    def test_blank_lines_at_the_end_are_left_out(self) -> None:
+        self.assertEqual(parse_help("pick abc123 First\n\n# Help\n\n\n", "#"), "# Help\n")
+
+    def test_indented_comments_are_comments_too(self) -> None:
+        self.assertEqual(parse_help("pick abc123 First\n\n  # Help\n#\n", "#"), "  # Help\n#\n")
+
+    def test_comments_start_with_the_comment_string(self) -> None:
+        text = "pick abc123 First\n\n; Help\n;\n"
+        self.assertEqual(parse_help(text, ";"), "; Help\n;\n")
+        self.assertEqual(parse_help(text, "#"), "")
+
+    def test_windows_line_endings(self) -> None:
+        self.assertEqual(parse_help("pick abc123 First\r\n\r\n# Help\r\n#\r\n", "#"), "# Help\n#\n")
 
 
 if __name__ == "__main__":

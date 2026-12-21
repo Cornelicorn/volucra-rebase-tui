@@ -18,6 +18,7 @@ from volucra_rebase_tui.rebase_todo import (
     CommitHash,
     CommitLine,
     UnknownLine,
+    format_todo,
     parse_todo,
 )
 from volucra_rebase_tui.terminal import Event, Key, Mouse, MouseKind, Resize, Terminal, Tick, Unknown
@@ -40,6 +41,7 @@ from volucra_rebase_tui.ui import (
     row_text,
     run,
     scroll_offset,
+    todo_file_text,
 )
 
 BASE = Base("onto", "9876543210fedcba", "Base subject")
@@ -237,8 +239,8 @@ class FakeTerminal:
         return event
 
 
-# git's comment string and an editor that is only a name
-SETTINGS = Settings("#", "edit")
+# git's comment string, full command words, an editor that is only a name and no help from git
+SETTINGS = Settings("#", False, "edit", todo_help="")
 
 
 def run_with(
@@ -549,7 +551,7 @@ class InsertExecTest(UiTestCase):
         self.assertEqual(terminal.edited, [item_file_text(Command.EXEC, [], "#")])
 
     def test_editor_runs_through_the_shell_with_its_arguments(self) -> None:
-        settings = Settings("#", "code --wait")
+        settings = dataclasses.replace(SETTINGS, editor="code --wait")
         _, terminal = run_with(commits(3), Key("x"), Edit("make"), Key("q"), settings=settings)
         sh, option, script, name, path = terminal.programs[0]
         self.assertEqual([sh, option, script, name], ["sh", "-c", 'code --wait "$@"', "code --wait"])
@@ -563,7 +565,7 @@ class InsertExecTest(UiTestCase):
     def test_comment_string_comes_from_git(self) -> None:
         start = commits(3)
         events = [Key("x"), Edit("; ignored\n# kept\n"), Key("q")]
-        result, terminal = run_with(start, *events, settings=Settings(";", "edit"))
+        result, terminal = run_with(start, *events, settings=Settings(";", False, "edit", todo_help=""))
         self.assertEqual(result, model.insert_after(start, execs("# kept")))
         self.assertTrue(terminal.edited[0].startswith(";"))
 
@@ -636,6 +638,117 @@ class CommandKindsTest(UiTestCase):
                 result, terminal = run_with(start, Key("enter"), Edit("changed\n"), Key("q"))
                 self.assertEqual(terminal.edited, [item_file_text(command, [text], "#")])
                 self.assertEqual(result, model.replace_line(start, 1, [CommandLine(command, "changed")]))
+
+
+# A list in screen order, newest first, with several kinds of lines
+MIXED = (
+    "pick 3333333 newest",
+    "exec make test",
+    "fixup -C 2222222 middle",
+    "break",
+    "pick 1111111 oldest",
+)
+
+
+# Help as git writes it into the todo file, shortened
+GIT_HELP = """\
+# Rebase 1111111..3333333 onto 0000000 (3 commands)
+#
+# Commands:
+# p, pick <commit> = use commit
+#
+"""
+
+
+class TodoFileTest(unittest.TestCase):
+    def test_help_from_git_on_top_then_the_list_in_git_format(self) -> None:
+        todo = make_state(MIXED).to_todo()
+        text = todo_file_text(todo, dataclasses.replace(SETTINGS, todo_help=GIT_HELP))
+        self.assertEqual(text, GIT_HELP + "\n" + format_todo(todo, abbreviate=False))
+
+    def test_without_help_from_git_the_tool_has_its_own(self) -> None:
+        todo = make_state(MIXED).to_todo()
+        text = todo_file_text(todo, SETTINGS)
+        list_text = format_todo(todo, abbreviate=False)
+        self.assertTrue(text.endswith("\n\n" + list_text))
+        for line in text.removesuffix(list_text).splitlines():
+            self.assertTrue(line == "" or line.startswith("#"), line)
+            self.assertEqual(line, line.rstrip())
+
+    def test_own_help_lists_the_commands_like_git(self) -> None:
+        text = todo_file_text([], SETTINGS)
+        short_and_long = {
+            "p": "pick",
+            "r": "reword",
+            "e": "edit",
+            "s": "squash",
+            "f": "fixup",
+            "x": "exec",
+            "b": "break",
+            "d": "drop",
+            "l": "label",
+            "t": "reset",
+            "m": "merge",
+            "u": "update-ref",
+        }
+        for short, word in short_and_long.items():
+            with self.subTest(command=word):
+                self.assertIn(f"\n# {short}, {word} ", text)
+
+    def test_short_commands_and_the_comment_string_come_from_the_settings(self) -> None:
+        todo = make_state(MIXED).to_todo()
+        text = todo_file_text(todo, Settings(";", True, "edit", todo_help=""))
+        self.assertTrue(text.startswith(";"))
+        self.assertTrue(text.endswith(format_todo(todo, abbreviate=True)))
+
+    def test_list_comes_back_unchanged(self) -> None:
+        todo = make_state(MIXED).to_todo()
+        with_git_help = dataclasses.replace(SETTINGS, todo_help=GIT_HELP)
+        for settings in (SETTINGS, Settings(";", True, "edit", todo_help=""), with_git_help):
+            with self.subTest(settings=settings):
+                self.assertEqual(parse_todo(todo_file_text(todo, settings), settings.comment), todo)
+
+
+class EditAsTextTest(UiTestCase):
+    def test_v_opens_the_list_in_a_file_called_git_rebase_todo(self) -> None:
+        start = make_state(MIXED, at=1)
+        result, terminal = run_with(start, Key("v"), Key("q"))
+        self.assertEqual(terminal.edited, [todo_file_text(start.to_todo(), SETTINGS)])
+        *_, path = terminal.programs[0]
+        self.assertEqual(Path(path).name, "git-rebase-todo")
+        self.assertFalse(Path(path).parent.exists())
+        self.assertEqual(result, model.replace_all(start, start.to_todo()))
+
+    def test_edited_text_replaces_the_list(self) -> None:
+        start = make_state(MIXED, at=2, selection={0, 4})
+        text = "# a comment\npick 1111111 oldest\n\nexec make\nf -C 2222222 middle\npick 3333333 newest\n"
+        result, _ = run_with(start, Key("v"), Edit(text), Key("q"))
+        self.assertEqual(result, model.replace_all(start, parse_todo(text, "#")))
+        assert result is not None
+        self.assertEqual(result.selection, frozenset())
+
+    def test_short_commands_and_the_comment_string_come_from_git(self) -> None:
+        start = make_state(MIXED)
+        settings = Settings(";", True, "edit", todo_help="")
+        text = "; pick 3333333 newest\np 1111111 oldest\n"
+        result, terminal = run_with(start, Key("v"), Edit(text), Key("q"), settings=settings)
+        self.assertEqual(terminal.edited, [todo_file_text(start.to_todo(), settings)])
+        self.assertEqual(result, model.replace_all(start, parse_todo(text, ";")))
+
+    def test_editor_error_keeps_the_list(self) -> None:
+        start = make_state(MIXED, at=1, selection={0})
+        for edit in (Edit("pick 1111111 oldest\n", status=1), Edit(None)):
+            with self.subTest(edit=edit):
+                result, _ = run_with(start, Key("v"), edit, Key("q"))
+                self.assertEqual(result, start)
+
+    def test_empty_file_empties_the_list_in_one_undo_step(self) -> None:
+        start = make_state(MIXED)
+        # git would refuse the empty list, so q warns and Ctrl+Z brings the list back
+        result, terminal = run_with(start, Key("v"), Edit(""), Key("q"), Key("ctrl+z"), Key("q"))
+        self.assertEqual(result, start)
+        self.assertNotIn("3333333", "".join(terminal.seen[1].rows))
+        self.assertIn("Nothing to do", "".join(terminal.seen[2].rows))
 
 
 class PagerEnvironmentTest(unittest.TestCase):
@@ -1005,7 +1118,7 @@ class DragAndDropTest(UiTestCase):
 
     def test_other_input_waits_until_the_drag_ends(self) -> None:
         start = commits(6)
-        waiting = [Key("d"), Key("q"), Key("x"), WHEEL_DOWN, Mouse(MouseKind.RIGHT_PRESS, 4, 10)]
+        waiting = [Key("d"), Key("q"), Key("x"), Key("v"), WHEEL_DOWN, Mouse(MouseKind.RIGHT_PRESS, 4, 10)]
         result, terminal = run_with(start, press(0), move(2), *waiting, release(2), Key("q"))
         self.assertEqual(result, model.drag_to(start, 0, 2))
         self.assertEqual(terminal.programs, [])
@@ -1206,6 +1319,7 @@ class MessagePromptTest(UiTestCase):
             Key("a"),
             Key("ctrl+y"),
             Key("x"),
+            Key("v"),
         ]
         events = [Key("C"), *ignored, Unknown("\x1b[99~"), Size(10, 80), Key("enter"), Key("q")]
         result, terminal = run_with(start, *events)

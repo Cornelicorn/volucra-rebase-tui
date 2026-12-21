@@ -3,7 +3,7 @@ import subprocess
 from pathlib import Path
 
 from .model import State
-from .rebase_todo import format_todo, parse_todo
+from .rebase_todo import format_todo, parse_help, parse_todo
 from .terminal import Terminal, attach_tty, show_events
 from .ui import Base, Settings, run
 
@@ -118,7 +118,7 @@ def main() -> int:
     todo = parse_todo(text, comment)
     abbreviate = get_abbreviation()
     base = get_base(todo_file)
-    settings = Settings(comment, get_editor())
+    settings = Settings(comment, abbreviate, get_editor(), parse_help(text, comment))
     with Terminal() as terminal:
         result = run(terminal, State.from_todo(todo), base, settings)
     if result is None:

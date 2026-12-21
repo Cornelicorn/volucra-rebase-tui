@@ -195,14 +195,26 @@ class MainTest(CliTestCase):
         main()
         self.assertEqual(self.received[0][1], Base("onto", FULL_HASH, "Base subject"))
 
-    def test_passes_the_comment_string_and_the_editor_to_the_ui(self) -> None:
+    def test_passes_the_comment_string_the_abbreviation_and_the_editor_to_the_ui(self) -> None:
         self.todo_file.write_text("; a comment\npick 1111111 older\n")
-        self.use_git(FakeGit({"core.commentChar": ";"}, variables={"GIT_EDITOR": "nano"}))
+        self.run_returning(lambda state: state)
+        for abbreviate in (False, True):
+            with self.subTest(abbreviate=abbreviate):
+                config = {"core.commentChar": ";", "rebase.abbreviateCommands": str(abbreviate).lower()}
+                self.use_git(FakeGit(config, variables={"GIT_EDITOR": "nano"}))
+                self.received.clear()
+                main()
+                state, _, settings = self.received[0]
+                self.assertEqual(len(state.lines), 1)
+                self.assertEqual(settings, Settings(";", abbreviate, "nano", todo_help=""))
+
+    def test_passes_the_help_from_the_todo_file_to_the_ui(self) -> None:
+        todo_help = "; Rebase 1111111 onto 0000000 (1 command)\n;\n; Commands:\n"
+        self.todo_file.write_text(f"pick 1111111 older\n\n{todo_help}")
+        self.use_git(FakeGit({"core.commentChar": ";"}))
         self.run_returning(lambda state: state)
         main()
-        state, _, settings = self.received[0]
-        self.assertEqual(len(state.lines), 1)
-        self.assertEqual(settings, Settings(";", "nano"))
+        self.assertEqual(self.received[0][2].todo_help, todo_help)
 
     def test_connects_the_terminal_before_starting_the_ui(self) -> None:
         self.use_git(FakeGit())

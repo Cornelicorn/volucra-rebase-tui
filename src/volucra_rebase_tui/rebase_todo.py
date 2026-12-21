@@ -137,6 +137,17 @@ def parse_todo(text: str, comment_char: str) -> list[TodoLine]:
     return [parsed for line in text.splitlines() if (parsed := parse_line(line, comment_char)) is not None]
 
 
+def parse_help(text: str, comment_char: str) -> str:
+    """The comment lines at the end of text, where git writes its help, or "" if there are none"""
+    help_lines: list[str] = []
+    for line in reversed(text.rstrip().splitlines()):
+        # A blank line separates the help from the list, which can hold comments of its own
+        if not line.lstrip().startswith(comment_char):
+            break
+        help_lines.append(line)
+    return "".join(f"{line}\n" for line in reversed(help_lines))
+
+
 def format_todo(lines: Sequence[TodoLine], abbreviate: bool) -> str:
     ret: list[str] = []
     for line in lines:

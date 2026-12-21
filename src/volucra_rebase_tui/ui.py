@@ -29,6 +29,7 @@ from .model import (
     move_to_top,
     move_up,
     prompt_back,
+    replace_all,
     replace_line,
     set_action,
     start_message,
@@ -44,6 +45,7 @@ from .rebase_todo import (
     TodoLine,
     UnknownLine,
     format_todo,
+    parse_todo,
 )
 from .terminal import Key, Mouse, MouseKind, Terminal, Tick
 
@@ -121,6 +123,27 @@ COMMAND_USAGE = {
     Command.UPDATE_REF: "<ref>",
 }
 
+# The comment above the list that v opens in git's editor when the todo file has no help from git
+TODO_HELP = (
+    "Commands:",
+    "p, pick <commit> = use the commit",
+    "r, reword <commit> = use the commit, but edit its message",
+    "e, edit <commit> = use the commit, but stop to amend it",
+    "s, squash <commit> = meld into the previous commit and combine the messages",
+    "f, fixup [-C | -c] <commit> = meld into the previous commit and keep its message;",
+    "                    -C keeps the message of this commit instead, -c edits it",
+    "x, exec <command> = run the command in the shell",
+    "b, break = stop here",
+    "d, drop <commit> = remove the commit",
+    "l, label <label> = give the current HEAD a name",
+    "t, reset <label> = reset HEAD to the label",
+    "m, merge [-C <commit> | -c <commit>] <label> [# <oneline>]",
+    "        = merge the label into HEAD, with the message of the -C or -c commit",
+    "u, update-ref <ref> = update the ref to this point at the end of the rebase",
+    "",
+    "The lines run from top to bottom. A removed commit line drops that commit.",
+)
+
 # Keys and what they do, as the help screen lists them
 HELP: list[tuple[str, str]] = [
     (f"{UP_ARROW}/{DOWN_ARROW}, k/j", "Move the highlight"),
@@ -145,6 +168,7 @@ HELP: list[tuple[str, str]] = [
     ("x l t m u", "Insert exec, label, reset, merge, update-ref lines after the highlight"),
     ("Enter on a command", "Edit an exec, label, reset, merge or update-ref line in git's editor"),
     (f"Enter, {RIGHT_ARROW}", "Show the highlighted commit with git show"),
+    ("v", "Edit the whole list as text in git's editor"),
     ("Ctrl+Z / Ctrl+Y", "Undo / redo"),
     ("?", "Show this help"),
     ("q", "Write the todo list and start the rebase"),
@@ -165,8 +189,12 @@ class Settings:
 
     # The string that starts a comment line
     comment: str
+    # Whether the todo list uses short commands, from rebase.abbreviateCommands
+    abbreviate: bool
     # The command that starts git's editor
     editor: str
+    # The help git wrote into the todo file as comment lines, or "" if there was none
+    todo_help: str
 
 
 @dataclass(frozen=True)
@@ -276,27 +304,44 @@ def items_from_file(text: str, comment: str) -> list[str]:
     return [line for line in lines if line and not line.startswith(comment)]
 
 
+def edit_text(terminal: Terminal, settings: Settings, name: str, text: str) -> str | None:
+    """text after the user edits it in git's editor in a file called name, or None if the editor fails"""
+    with tempfile.TemporaryDirectory(prefix="volucra-rebase-tui-") as directory:
+        path = Path(directory, name)
+        path.write_text(text, encoding="utf-8", errors="surrogateescape")
+        # Like git, run the editor through the shell, as it may come with arguments
+        status = terminal.run_program(["sh", "-c", f'{settings.editor} "$@"', settings.editor, str(path)])
+        if status != 0:
+            return None
+        try:
+            return path.read_text(encoding="utf-8", errors="surrogateescape")
+        except OSError:
+            # The editor removed the file
+            return None
+
+
 def write_commands(
     terminal: Terminal, settings: Settings, command: Command, texts: Sequence[str]
 ) -> list[CommandLine]:
     """The command lines the user writes in git's editor, starting from texts; none if the user cancels"""
-    with tempfile.NamedTemporaryFile(
-        "w", encoding="utf-8", errors="surrogateescape", prefix=f"{command}-", suffix=".txt", delete=False
-    ) as file:
-        file.write(item_file_text(command, texts, settings.comment))
-    path = Path(file.name)
-    try:
-        # Like git, run the editor through the shell, as it may come with arguments
-        status = terminal.run_program(["sh", "-c", f'{settings.editor} "$@"', settings.editor, file.name])
-        if status != 0:
-            return []
-        text = path.read_text(encoding="utf-8", errors="surrogateescape")
-    except OSError:
-        # The editor removed the file
+    text = edit_text(terminal, settings, f"{command}.txt", item_file_text(command, texts, settings.comment))
+    if text is None:
         return []
-    finally:
-        path.unlink(missing_ok=True)
     return [CommandLine(command, item) for item in items_from_file(text, settings.comment)]
+
+
+def default_todo_help(comment: str) -> str:
+    """The comment lines of TODO_HELP, starting with comment"""
+    lines = [*TODO_HELP, f"Lines starting with {comment} are ignored."]
+    # An empty line becomes a bare comment string, without a trailing space
+    return "".join(f"{comment} {line}".rstrip() + "\n" for line in lines)
+
+
+def todo_file_text(todo: Sequence[TodoLine], settings: Settings) -> str:
+    """The text of the file in which the user edits todo, given in file order, in git's editor"""
+    # git's own help matches the installed version of git
+    todo_help = settings.todo_help or default_todo_help(settings.comment)
+    return todo_help + "\n" + format_todo(todo, settings.abbreviate)
 
 
 def pager_environment(environment: Mapping[str, str]) -> dict[str, str]:
@@ -556,6 +601,13 @@ def run(terminal: Terminal, state: State, base: Base | None, settings: Settings)
             case Key(name) if name in INSERT_KEYS:
                 if lines := write_commands(terminal, settings, INSERT_KEYS[name], []):
                     history.apply(insert_after(state, lines))
+            case Key("v"):
+                # With git's name for the file, editors highlight it like a todo list
+                text = edit_text(
+                    terminal, settings, "git-rebase-todo", todo_file_text(state.to_todo(), settings)
+                )
+                if text is not None:
+                    history.apply(replace_all(state, parse_todo(text, settings.comment)))
             case Key(name) if name in COMMANDS:
                 history.apply(COMMANDS[name](state))
             case Key(name) if name in MESSAGE_KEYS:
