@@ -1,13 +1,17 @@
 [project]
 name = "volucra-rebase-tui"
 version = "0.1.0"
-description = "Add your description here"
+description = "A terminal sequence editor for git rebase -i, with keyboard and mouse"
 readme = "README.md"
 authors = [
     { name = "Cornelius Hoffmann", email = "coding@volucra.de" }
 ]
 requires-python = ">=3.13"
 dependencies = []
+
+[project.urls]
+Repository = "https://github.com/Cornelicorn/volucra-rebase-tui"
+Releases = "https://github.com/Cornelicorn/volucra-rebase-tui/releases"
 
 [project.scripts]
 volucra-rebase-tui = "volucra_rebase_tui.cli:main"

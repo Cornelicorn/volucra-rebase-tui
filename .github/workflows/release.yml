@@ -1,0 +1,53 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  draft-release:
+    name: Draft a release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Check that the tag matches the version of the package
+        run: |
+          version="$(uv version --short)"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::The tag $GITHUB_REF_NAME doesn't match the version $version in pyproject.toml"
+            exit 1
+          fi
+
+      - name: Build the package
+        run: uv build
+
+      # A single file for servers without uv. The publish workflow only sends the wheel and sdist to PyPI.
+      - name: Build the zipapp
+        run: python3 -m zipapp src --python "/usr/bin/env python3" --compress --output dist/volucra-rebase-tui.pyz
+
+      - name: Take the release notes from the changelog
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if ! awk -v heading="## [$version]" '
+            /^## / { if (found) exit; found = index($0, heading) == 1; seen = seen || found; next }
+            found
+            END { exit !seen }
+          ' CHANGELOG.md > release-notes.md; then
+            echo "::error::CHANGELOG.md has no section for $version"
+            exit 1
+          fi
+
+      - name: Draft the release with the built package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # The generated notes, e.g. the dependency updates, follow the ones of the changelog
+        run: >-
+          gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag --title "$GITHUB_REF_NAME"
+          --notes-file release-notes.md --generate-notes

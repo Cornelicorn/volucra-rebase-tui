@@ -1,0 +1,26 @@
+name: Tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Unit and end-to-end tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Install the dependencies
+        run: uv sync --locked
+
+      # On Linux, the end-to-end tests also drag with the mouse, which they skip on macOS
+      - name: Run the tests
+        run: uv run python -m unittest discover --start-directory tests --verbose
