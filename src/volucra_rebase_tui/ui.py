@@ -1,6 +1,7 @@
 import curses
 import os
 import tempfile
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -251,25 +252,56 @@ def author_column_width(commits: Mapping[str, CommitInfo], width: int) -> int | 
     """The width of the author column on a screen width wide, or None if author and date don't fit"""
     if not commits:
         return None
-    longest = max(len(info.author) for info in commits.values())
+    longest = max(text_width(info.author) for info in commits.values())
     # What the other columns leave for the author, the space after it and the subject
     room = width - (GUTTER_WIDTH + LONGEST_ACTION + 1 + SHORT_HASH + 1 + DATE_WIDTH + 1)
     author_width = min(longest, max(MIN_AUTHOR_WIDTH, room - 1 - PREFERRED_SUBJECT_WIDTH))
     return author_width if room - 1 - author_width >= MIN_SUBJECT_WIDTH else None
 
 
+def char_width(char: str) -> int:
+    """The number of terminal cells that char takes"""
+    # Combining marks, and joiners like those in some emoji, go onto the character before them
+    if unicodedata.category(char) in ("Mn", "Me", "Cf"):
+        return 0
+    # Wide and fullwidth characters, such as CJK and most emoji
+    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+
+
+def text_width(text: str) -> int:
+    """The number of terminal cells that text takes"""
+    return sum(char_width(char) for char in text)
+
+
+def cut(text: str, width: int) -> str:
+    """The longest start of text that takes at most width cells"""
+    used = 0
+    for index, char in enumerate(text):
+        used += char_width(char)
+        if used > width:
+            return text[:index]
+    return text
+
+
+def clip(text: str, width: int) -> str:
+    """text cut off or padded with spaces to width cells"""
+    text = cut(text, width)
+    # Without the second half of a wide character, one cell stays free
+    return text + " " * (width - text_width(text))
+
+
 def fit(text: str, width: int) -> str:
-    """text cut off with an ellipsis or padded with spaces to width"""
-    if len(text) > width:
-        return text[: width - 1] + ELLIPSIS
-    return text.ljust(width)
+    """text cut off with an ellipsis or padded with spaces to width cells"""
+    if text_width(text) > width:
+        text = cut(text, width - 1) + ELLIPSIS
+    return clip(text, width)
 
 
 def commit_text(
     label: str, commit: str, info: CommitInfo | None, subject: str, author_width: int | None
 ) -> str:
     """The columns for commit with label as its action, and author and date if author_width is given"""
-    columns = [f"{label:<{LONGEST_ACTION}}", f"{commit[:SHORT_HASH]:<{SHORT_HASH}}"]
+    columns = [f"{label:<{LONGEST_ACTION}}", clip(commit, SHORT_HASH)]
     if author_width is not None:
         author, date = ("", "") if info is None else (info.author, info.date)
         columns += [fit(author, author_width), f"{date:<{DATE_WIDTH}}"]
@@ -461,13 +493,16 @@ def draw(
         if line.id in state.selection:
             attributes |= selected_attributes()
             screen.addnstr(row, 0, SELECTION_MARK, GUTTER_WIDTH, selected_attributes())
-        text = row_text(line.todo, commits, author_width).ljust(width - GUTTER_WIDTH)
-        screen.addnstr(row, GUTTER_WIDTH, text, width - GUTTER_WIDTH, attributes)
+        # The text fills the row, for the highlight bar, but mustn't wrap onto the next one
+        text = clip(row_text(line.todo, commits, author_width), width - GUTTER_WIDTH)
+        # addnstr counts characters, which can be more or fewer than cells
+        screen.addnstr(row, GUTTER_WIDTH, text, len(text), attributes)
     # Draw a base dimmed if given and it should be shown with the current offset.
     if base is not None and 0 <= (base_row := (len(state.lines) - offset)) < rows:
         info = commits.get(base.commit)
         text = commit_text(base.label, base.commit, info, base.subject, author_width)
-        screen.addnstr(base_row, GUTTER_WIDTH, text, width - GUTTER_WIDTH, curses.A_DIM)
+        text = cut(text, width - GUTTER_WIDTH)
+        screen.addnstr(base_row, GUTTER_WIDTH, text, len(text), curses.A_DIM)
     draw_status_line(screen, state, message)
     screen.refresh()
 

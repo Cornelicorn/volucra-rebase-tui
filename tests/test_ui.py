@@ -1,6 +1,7 @@
 import curses
 import dataclasses
 import os
+import unicodedata
 import unittest
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -37,7 +38,11 @@ from volucra_rebase_tui.ui import (
     Settings,
     author_column_width,
     autoscroll_offset,
+    char_width,
+    clip,
+    cut,
     drop_position,
+    fit,
     item_file_text,
     items_from_file,
     line_at,
@@ -45,6 +50,7 @@ from volucra_rebase_tui.ui import (
     row_text,
     run,
     scroll_offset,
+    text_width,
     todo_file_text,
 )
 
@@ -98,10 +104,11 @@ def index_of_highlight(state: State | None) -> int:
 
 @dataclass(frozen=True)
 class Shown:
-    """What the screen showed: the text of every row and the attributes of every cell."""
+    """What the screen showed: the text of every row, and the text and attributes of every cell."""
 
     rows: tuple[str, ...]
     attributes: tuple[tuple[int, ...], ...]
+    cells: tuple[tuple[str, ...], ...]
 
     def row_of(self, text: str) -> int:
         """The first row that contains text."""
@@ -110,14 +117,31 @@ class Shown:
                 return row
         raise AssertionError(f"{text!r} isn't on the screen:\n" + "\n".join(self.rows))
 
+    def column_of(self, text: str) -> int:
+        """The cell in which the first occurrence of text on the screen starts."""
+        row = self.row_of(text)
+        index = self.rows[row].index(text)
+        length = 0
+        for column, cell in enumerate(self.cells[row]):
+            if length == index and cell:
+                return column
+            length += len(cell)
+        raise AssertionError(f"{text!r} starts inside a cell")
+
     def attributes_of(self, text: str) -> int:
         """The attributes of the first character of text on the screen."""
-        row = self.row_of(text)
-        return self.attributes[row][self.rows[row].index(text)]
+        return self.attributes[self.row_of(text)][self.column_of(text)]
 
     def has_highlight_bar(self) -> bool:
         """Whether a row is drawn reversed across its last column."""
         return any(attributes[-1] & curses.A_REVERSE for attributes in self.attributes)
+
+
+def cells_of(char: str) -> int:
+    """The cells that char takes on the fake screen: 2 for wide characters, none for combining marks."""
+    if unicodedata.combining(char) or char == "\N{ZERO WIDTH JOINER}":
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
 
 
 class FakeScreen:
@@ -125,6 +149,8 @@ class FakeScreen:
 
     Like curses, it refuses writes outside the window and into the bottom-right cell. It also refuses
     text that would wrap onto the next row, which curses allows, because wrapped text garbles the screen.
+    Wide characters take two cells, and the second one holds no text. Combining marks join the cell
+    before them.
     """
 
     def __init__(self, height: int, width: int) -> None:
@@ -147,19 +173,26 @@ class FakeScreen:
 
     def addnstr(self, row: int, column: int, text: str, n: int, attributes: int = 0) -> None:
         written = text if n < 0 else text[:n]
-        end = column + len(written)
+        end = column + sum(cells_of(char) for char in written)
         if not (0 <= row < self.height and 0 <= column < self.width) or end > self.width:
             raise curses.error(f"addnstr() at row {row}, column {column} past the window")
         if row == self.height - 1 and end == self.width:
             raise curses.error("addnstr() into the bottom-right cell")
-        for i, char in enumerate(written):
-            self.chars[row][column + i] = char
-            self.cell_attributes[row][column + i] = attributes
+        position = column
+        for char in written:
+            cells = cells_of(char)
+            if cells == 0:
+                self.chars[row][position - 1] += char
+                continue
+            self.chars[row][position : position + cells] = [char, ""][:cells]
+            self.cell_attributes[row][position : position + cells] = [attributes] * cells
+            position += cells
 
     def shown(self) -> Shown:
         return Shown(
             tuple("".join(chars) for chars in self.chars),
             tuple(tuple(attributes) for attributes in self.cell_attributes),
+            tuple(tuple(chars) for chars in self.chars),
         )
 
 
@@ -418,6 +451,103 @@ class CommitColumnsTest(UiTestCase):
         self.assertIn("Abort", question.rows[-1])
         for shown in (prompt, question):
             self.assertIn("Ada Lovelace", shown.rows[1])
+
+
+ACUTE = "\N{COMBINING ACUTE ACCENT}"
+
+
+class DisplayWidthTest(unittest.TestCase):
+    def test_cells_of_each_kind_of_character(self) -> None:
+        widths = {
+            "a": 1,
+            "ä": 1,
+            "→": 1,
+            "漢": 2,
+            "\N{FULLWIDTH LATIN CAPITAL LETTER A}": 2,
+            "🎉": 2,
+            ACUTE: 0,
+            "\N{ZERO WIDTH JOINER}": 0,
+        }
+        for char, width in widths.items():
+            with self.subTest(char=char):
+                self.assertEqual(char_width(char), width)
+
+    def test_text_width_adds_up_the_cells(self) -> None:
+        self.assertEqual(text_width("日本語 ok"), 9)
+        self.assertEqual(text_width(f"Cafe{ACUTE}"), 4)
+        self.assertEqual(text_width(""), 0)
+
+    def test_cut_keeps_what_fits(self) -> None:
+        self.assertEqual(cut("日本語", 6), "日本語")
+        self.assertEqual(cut("日本語", 5), "日本")
+        self.assertEqual(cut("abc", 0), "")
+
+    def test_cut_keeps_combining_marks_with_their_character(self) -> None:
+        self.assertEqual(cut(f"e{ACUTE}x", 1), f"e{ACUTE}")
+        self.assertEqual(cut(f"xe{ACUTE}", 1), "x")
+
+    def test_clip_fills_the_cell_a_wide_character_leaves_free(self) -> None:
+        self.assertEqual(clip("日本語", 5), "日本 ")
+        self.assertEqual(clip("ab", 4), "ab  ")
+
+    def test_fit_puts_the_ellipsis_after_what_fits(self) -> None:
+        self.assertEqual(fit("日本語の名前", 6), f"日本{ELLIPSIS} ")
+        self.assertEqual(fit("日本語の名前", 7), f"日本語{ELLIPSIS}")
+        self.assertEqual(fit("日本", 4), "日本")
+
+    def test_wide_hash_keeps_the_subject_column(self) -> None:
+        # v lets the user write anything in place of a hash
+        wide = plain_text(CommitLine(Action.PICK, CommitHash("漢字漢字"), "Subject"))
+        narrow = plain_text(CommitLine(Action.PICK, CommitHash("0123456789"), "Subject"))
+        self.assertEqual(text_width(wide.partition("Subject")[0]), narrow.index("Subject"))
+
+    def test_author_column_counts_cells(self) -> None:
+        commits = {
+            "1111111": CommitInfo("山田太郎山田太郎", "10-12-2025", "First"),
+            "2222222": CommitInfo("Ada Lovelace", "11-12-2025", "Second"),
+        }
+        self.assertEqual(author_column_width(commits, 200), 16)
+
+
+class WideCharacterTest(UiTestCase):
+    def test_wide_subject_stops_at_the_right_edge_with_the_bar_to_the_end(self) -> None:
+        start = make_state([f"pick 0123456789 {'漢字' * 40}", "pick 1111111 Second"])
+        _, terminal = run_with(start, Key("q"), width=40)
+        shown = terminal.seen[0]
+        self.assertIn("0123456 漢字漢字", shown.rows[0])
+        self.assertTrue(shown.attributes[0][-1] & curses.A_REVERSE)
+
+    def test_combining_marks_dont_shorten_the_bar(self) -> None:
+        start = make_state([f"pick 0123456789 {f'e{ACUTE}' * 60}", "pick 1111111 Second"])
+        _, terminal = run_with(start, Key("q"), width=40)
+        self.assertTrue(terminal.seen[0].attributes[0][-1] & curses.A_REVERSE)
+
+    def test_wide_authors_keep_date_and_subject_lined_up(self) -> None:
+        commits = {
+            "0123456789": CommitInfo("山田太郎", "10-12-2025", "First"),
+            "1111111": CommitInfo("Ada Lovelace", "11-12-2025", "Second"),
+        }
+        start = make_state(["pick 0123456789 First", "pick 1111111 Second"])
+        _, terminal = run_with(start, Key("q"), commits=commits)
+        shown = terminal.seen[0]
+        self.assertEqual(shown.column_of("10-12-2025"), shown.column_of("11-12-2025"))
+        self.assertEqual(shown.column_of("First"), shown.column_of("Second"))
+
+    def test_long_wide_author_ends_in_an_ellipsis(self) -> None:
+        commits = {
+            "0123456789": CommitInfo("山田太郎山田太郎山田太郎山田太郎山田太郎", "10-12-2025", "First"),
+            "1111111": CommitInfo("Ada Lovelace", "11-12-2025", "Second"),
+        }
+        start = make_state(["pick 0123456789 First", "pick 1111111 Second"])
+        _, terminal = run_with(start, Key("q"), commits=commits, width=80)
+        shown = terminal.seen[0]
+        self.assertIn(f"山田太{ELLIPSIS}", shown.rows[0])
+        self.assertEqual(shown.column_of("10-12-2025"), shown.column_of("11-12-2025"))
+
+    def test_wide_base_subject_stops_at_the_right_edge(self) -> None:
+        base = Base("onto", "9876543210fedcba", "基" * 40)
+        _, terminal = run_with(make_state(["pick 1111111 First"]), Key("q"), base=base, width=40)
+        self.assertIn("9876543 基基", terminal.seen[0].rows[1])
 
 
 class ScrollOffsetTest(unittest.TestCase):
