@@ -5,6 +5,9 @@ from typing import Self
 
 from .rebase_todo import Action, CommitLine, TodoLine
 
+# The actions that pick the message of a chain
+MESSAGE_ACTIONS = (Action.FIXUP_KEEP_MESSAGE, Action.FIXUP_EDIT_MESSAGE)
+
 
 @dataclass(frozen=True)
 class Line:
@@ -249,6 +252,148 @@ def set_action(state: State, action: Action) -> State:
     target_ids = set(state.targets)
     lines = tuple(_with_action(line, action) if line.id in target_ids else line for line in state.lines)
     return dataclasses.replace(state, lines=lines)
+
+
+@dataclass(frozen=True)
+class Chain:
+    """A commit and the squash and fixup commits that fold into it"""
+
+    # None when no older commit is left to fold into
+    root: int | None
+    # Every commit of the chain in screen order, the root last
+    members: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class Prompt:
+    """A C or c operation that asks each chain which message to keep"""
+
+    action: Action
+    # The chains to ask, from top to bottom; each has a root
+    chains: tuple[Chain, ...]
+    # The list as it was when each prompt so far opened
+    states: tuple[State, ...]
+    # The chain member highlighted in the prompt
+    highlight: int
+
+    @property
+    def chain(self) -> Chain:
+        """The chain the prompt asks"""
+        return self.chains[len(self.states) - 1]
+
+    @property
+    def state(self) -> State:
+        """The list as the prompt shows it"""
+        return self.states[-1]
+
+
+def _folds(action: Action) -> bool:
+    """Whether a commit with action folds into the next older commit"""
+    return action is Action.SQUASH or action.is_fixup
+
+
+def _live_commits(state: State) -> list[tuple[int, Action]]:
+    """The id and action of every commit that isn't dropped, in screen order"""
+    return [
+        (line.id, line.todo.action)
+        for line in state.lines
+        if isinstance(line.todo, CommitLine) and line.todo.action is not Action.DROP
+    ]
+
+
+def chain_of(state: State, line_id: int) -> Chain:
+    """The chain that the commit with line_id belongs to"""
+    commits = _live_commits(state)
+    ids = [commit_id for commit_id, _ in commits]
+    if line_id not in ids:
+        raise ValueError(f"No commit that isn't dropped has id {line_id}")
+    # Down to the root, which is older and so further down
+    bottom = ids.index(line_id)
+    while bottom < len(commits) and _folds(commits[bottom][1]):
+        bottom += 1
+    root = ids[bottom] if bottom < len(ids) else None
+    # Up through everything that folds into it
+    top = bottom
+    while top > 0 and _folds(commits[top - 1][1]):
+        top -= 1
+    return Chain(root, tuple(ids[top : bottom + 1]))
+
+
+def choose_message(state: State, line_id: int, action: Action) -> State:
+    """Keep the message of the commit with line_id in its chain, marking it with action"""
+    chain = chain_of(state, line_id)
+
+    def marked(line: Line) -> Line:
+        if line.id not in chain.members or line.id == chain.root:
+            return line
+        if line.id == line_id:
+            return _with_action(line, action)
+        # A chain keeps only one message
+        if isinstance(line.todo, CommitLine) and line.todo.action in MESSAGE_ACTIONS:
+            return _with_action(line, Action.FIXUP)
+        return line
+
+    return dataclasses.replace(state, lines=tuple(marked(line) for line in state.lines))
+
+
+def _prompt(action: Action, chains: tuple[Chain, ...], states: tuple[State, ...]) -> Prompt:
+    """The prompt for the chain after the choices made in states"""
+    state = states[-1]
+    chain = chains[len(states) - 1]
+    actions = {line.id: line.todo.action for line in state.lines if isinstance(line.todo, CommitLine)}
+    flagged = [member for member in chain.members if actions[member] in MESSAGE_ACTIONS]
+    # The member whose message the chain keeps so far; the root comes last
+    highlight = flagged[0] if len(flagged) == 1 else chain.members[-1]
+    return Prompt(action, chains, states, highlight)
+
+
+def start_message(state: State, action: Action) -> State | Prompt:
+    """Mark the target commit with action, or ask each chain of several targets which message to keep"""
+    targets = set(state.targets)
+    commits = [line.id for line in state.lines if line.id in targets and isinstance(line.todo, CommitLine)]
+    if not commits:
+        return state
+    if len(commits) == 1:
+        return choose_message(set_action(state, action), commits[0], action)
+    fixups = set_action(state, Action.FIXUP)
+    chains: list[Chain] = []
+    for commit in commits:
+        chain = chain_of(fixups, commit)
+        # Without a root, no message needs choosing
+        if chain.root is not None and chain not in chains:
+            chains.append(chain)
+    if not chains:
+        return fixups
+    return _prompt(action, tuple(chains), (fixups,))
+
+
+def move_prompt_highlight(prompt: Prompt, delta: int) -> Prompt:
+    """Move the highlight in prompt by delta chain members, negative for up"""
+    members = prompt.chain.members
+    index = max(0, min(members.index(prompt.highlight) + delta, len(members) - 1))
+    return dataclasses.replace(prompt, highlight=members[index])
+
+
+def highlight_in_prompt(prompt: Prompt, line_id: int) -> Prompt:
+    """Highlight the commit with line_id in prompt if it belongs to the chain"""
+    if line_id not in prompt.chain.members:
+        return prompt
+    return dataclasses.replace(prompt, highlight=line_id)
+
+
+def choose_in_prompt(prompt: Prompt) -> State | Prompt:
+    """Keep the message of the highlighted commit, then ask the next chain if one is left"""
+    state = choose_message(prompt.state, prompt.highlight, prompt.action)
+    if len(prompt.states) == len(prompt.chains):
+        return state
+    return _prompt(prompt.action, prompt.chains, (*prompt.states, state))
+
+
+def prompt_back(prompt: Prompt) -> Prompt | None:
+    """The prompt for the previous chain, or None at the first one"""
+    if len(prompt.states) == 1:
+        return None
+    return _prompt(prompt.action, prompt.chains, prompt.states[:-1])
 
 
 def _new_lines(state: State, todo_lines: Sequence[TodoLine]) -> tuple[Line, ...]:

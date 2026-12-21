@@ -506,6 +506,242 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(model.delete_or_drop(make_state()).lines, ())
 
 
+class ChainTest(unittest.TestCase):
+    def test_commit_without_folding_commits_is_its_own_chain(self) -> None:
+        state = make_state("pick a", "pick b")
+        self.assertEqual(model.chain_of(state, 1), model.Chain(1, (1,)))
+
+    def test_fixups_and_squashes_fold_into_the_next_older_commit(self) -> None:
+        state = make_state("pick a", "fixup b", "squash c", "fixup -C d", "fixup -c e", "pick f", "pick g")
+        chain = model.Chain(5, (1, 2, 3, 4, 5))
+        for line_id in chain.members:
+            with self.subTest(line_id=line_id):
+                self.assertEqual(model.chain_of(state, line_id), chain)
+        self.assertEqual(model.chain_of(state, 0), model.Chain(0, (0,)))
+        self.assertEqual(model.chain_of(state, 6), model.Chain(6, (6,)))
+
+    def test_every_other_action_can_be_a_root(self) -> None:
+        for action in ("pick", "reword", "edit"):
+            with self.subTest(action=action):
+                state = make_state("fixup a", f"{action} b")
+                self.assertEqual(model.chain_of(state, 0), model.Chain(1, (0, 1)))
+
+    def test_chain_ends_below_the_next_newer_commit_that_does_not_fold(self) -> None:
+        state = make_state("fixup a", "pick b", "fixup c", "pick d")
+        self.assertEqual(model.chain_of(state, 3), model.Chain(3, (2, 3)))
+        self.assertEqual(model.chain_of(state, 0), model.Chain(1, (0, 1)))
+
+    def test_lines_that_are_not_commits_and_dropped_commits_are_skipped(self) -> None:
+        state = make_state("fixup a", "break", "drop b", "exec make", "fixup c", "pick d")
+        for line_id in (0, 4, 5):
+            with self.subTest(line_id=line_id):
+                self.assertEqual(model.chain_of(state, line_id), model.Chain(5, (0, 4, 5)))
+
+    def test_dropped_commit_does_not_end_a_chain_above_it(self) -> None:
+        state = make_state("pick a", "drop b", "fixup c", "pick d")
+        self.assertEqual(model.chain_of(state, 3), model.Chain(3, (2, 3)))
+
+    def test_chain_without_an_older_commit_has_no_root(self) -> None:
+        state = make_state("pick a", "fixup b", "squash c")
+        self.assertEqual(model.chain_of(state, 1), model.Chain(None, (1, 2)))
+        self.assertEqual(model.chain_of(make_state("fixup a", "drop b"), 0), model.Chain(None, (0,)))
+
+    def test_lines_that_are_not_commits_and_dropped_commits_have_no_chain(self) -> None:
+        state = make_state("break", "drop a", "pick b")
+        for line_id in (0, 1):
+            with self.subTest(line_id=line_id), self.assertRaises(ValueError):
+                model.chain_of(state, line_id)
+
+
+KEEP = Action.FIXUP_KEEP_MESSAGE
+EDIT = Action.FIXUP_EDIT_MESSAGE
+
+
+class ChooseMessageTest(unittest.TestCase):
+    def test_chosen_member_gets_the_action(self) -> None:
+        state = make_state("pick a", "fixup b", "fixup c", "pick d")
+        self.assertEqual(
+            lines_of(model.choose_message(state, 1, KEEP)), ["pick a", "fixup -C b", "fixup c", "pick d"]
+        )
+        self.assertEqual(
+            lines_of(model.choose_message(state, 2, EDIT)), ["pick a", "fixup b", "fixup -c c", "pick d"]
+        )
+
+    def test_other_flags_in_the_chain_turn_into_fixup(self) -> None:
+        state = make_state("fixup -c a", "fixup b", "fixup -C c", "pick d")
+        self.assertEqual(
+            lines_of(model.choose_message(state, 1, KEEP)), ["fixup a", "fixup -C b", "fixup c", "pick d"]
+        )
+
+    def test_choosing_the_root_clears_the_chain(self) -> None:
+        state = make_state("fixup -C a", "fixup b", "fixup -c c", "pick d")
+        self.assertEqual(
+            lines_of(model.choose_message(state, 3, KEEP)), ["fixup a", "fixup b", "fixup c", "pick d"]
+        )
+
+    def test_other_chains_keep_their_flags(self) -> None:
+        state = make_state("fixup -C a", "pick b", "fixup c", "pick d")
+        self.assertEqual(
+            lines_of(model.choose_message(state, 2, KEEP)), ["fixup -C a", "pick b", "fixup -C c", "pick d"]
+        )
+
+    def test_squashes_stay_unless_chosen(self) -> None:
+        state = make_state("squash a", "fixup -C b", "pick c")
+        self.assertEqual(lines_of(model.choose_message(state, 2, KEEP)), ["squash a", "fixup b", "pick c"])
+        self.assertEqual(lines_of(model.choose_message(state, 0, KEEP)), ["fixup -C a", "fixup b", "pick c"])
+
+    def test_highlight_and_selection_stay(self) -> None:
+        state = model.choose_message(
+            make_state("fixup a", "fixup b", "pick c", at=2, selection=[0]), 1, KEEP
+        )
+        self.assertEqual(state.highlight, 2)
+        self.assertEqual(state.selection, {0})
+
+
+def marked(state: State, action: Action = KEEP) -> State:
+    """What C, or c for EDIT, does to state when it opens no prompt."""
+    result = model.start_message(state, action)
+    assert isinstance(result, State), result
+    return result
+
+
+def prompted(state: State, action: Action = KEEP) -> model.Prompt:
+    """The prompt that C, or c for EDIT, opens for state."""
+    result = model.start_message(state, action)
+    assert isinstance(result, model.Prompt), result
+    return result
+
+
+def chosen(prompt: model.Prompt) -> model.Prompt:
+    """The prompt for the next chain after choosing in prompt."""
+    result = model.choose_in_prompt(prompt)
+    assert isinstance(result, model.Prompt), result
+    return result
+
+
+def finished(prompt: model.Prompt) -> State:
+    """The list after choosing in the last prompt."""
+    result = model.choose_in_prompt(prompt)
+    assert isinstance(result, State), result
+    return result
+
+
+class StartMessageTest(unittest.TestCase):
+    def test_single_target_is_marked_directly(self) -> None:
+        for action, text in ((KEEP, "fixup -C a"), (EDIT, "fixup -c a")):
+            with self.subTest(action=action):
+                self.assertEqual(lines_of(marked(make_state("pick a", "pick b"), action)), [text, "pick b"])
+
+    def test_other_flag_in_the_new_chain_turns_into_fixup(self) -> None:
+        state = make_state("pick a", "fixup -C b", "pick c")
+        self.assertEqual(lines_of(marked(state)), ["fixup -C a", "fixup b", "pick c"])
+
+    def test_selected_commit_is_the_target(self) -> None:
+        state = make_state("pick a", "pick b", "pick c", at=0, selection=[1])
+        self.assertEqual(lines_of(marked(state)), ["pick a", "fixup -C b", "pick c"])
+
+    def test_dropped_commit_and_commit_without_an_older_one_are_marked_too(self) -> None:
+        self.assertEqual(lines_of(marked(make_state("drop a", "pick b"))), ["fixup -C a", "pick b"])
+        self.assertEqual(lines_of(marked(make_state("pick a"))), ["fixup -C a"])
+
+    def test_lines_that_are_not_commits_are_left_alone(self) -> None:
+        state = make_state("break", "pick a", "pick b")
+        self.assertEqual(marked(state), state)
+        selected = make_state("break", "pick a", "pick b", selection=[0, 1])
+        self.assertEqual(lines_of(marked(selected)), ["break", "fixup -C a", "pick b"])
+
+    def test_empty_list(self) -> None:
+        self.assertEqual(marked(make_state()), make_state())
+
+
+class PromptTest(unittest.TestCase):
+    def test_several_targets_become_fixup_and_their_chain_is_asked(self) -> None:
+        prompt = prompted(make_state("pick a", "drop b", "pick c", selection=[0, 1]))
+        self.assertEqual(lines_of(prompt.state), ["fixup a", "fixup b", "pick c"])
+        self.assertEqual(prompt.chain, model.Chain(2, (0, 1, 2)))
+        self.assertEqual(prompt.action, KEEP)
+
+    def test_flags_on_targets_turn_into_fixup(self) -> None:
+        prompt = prompted(make_state("fixup -C a", "pick b", "pick c", selection=[0, 1]))
+        self.assertEqual(lines_of(prompt.state), ["fixup a", "fixup b", "pick c"])
+
+    def test_highlight_starts_on_the_member_whose_message_the_chain_keeps(self) -> None:
+        prompt = prompted(make_state("pick a", "pick b", "fixup -c c", "pick d", selection=[0, 1]))
+        self.assertEqual(prompt.highlight, 2)
+
+    def test_highlight_starts_on_the_root_without_a_flag_or_with_several(self) -> None:
+        for flags in (("fixup c", "fixup d"), ("fixup -C c", "fixup -c d")):
+            with self.subTest(flags=flags):
+                prompt = prompted(make_state("pick a", "pick b", *flags, "pick e", selection=[0, 1]))
+                self.assertEqual(prompt.highlight, 4)
+
+    def test_one_prompt_per_chain_from_top_to_bottom(self) -> None:
+        prompt = prompted(make_state("pick a", "pick b", "pick c", "pick d", selection=[2, 0]))
+        self.assertEqual(prompt.chains, (model.Chain(1, (0, 1)), model.Chain(3, (2, 3))))
+
+    def test_groups_in_the_same_chain_share_a_prompt(self) -> None:
+        prompt = prompted(make_state("pick a", "fixup b", "pick c", "pick d", selection=[0, 2]))
+        self.assertEqual(prompt.chains, (model.Chain(3, (0, 1, 2, 3)),))
+
+    def test_targets_without_an_older_commit_get_no_prompt(self) -> None:
+        self.assertEqual(
+            lines_of(marked(make_state("pick a", "pick b", selection=[0, 1]))), ["fixup a", "fixup b"]
+        )
+        prompt = prompted(make_state("pick a", "pick b", "pick c", selection=[0, 2]))
+        self.assertEqual(prompt.chains, (model.Chain(1, (0, 1)),))
+        self.assertEqual(lines_of(prompt.state), ["fixup a", "pick b", "fixup c"])
+
+    def test_highlight_moves_only_among_the_chain_members(self) -> None:
+        prompt = prompted(make_state("pick a", "break", "pick b", "pick c", selection=[0, 2]))
+        self.assertEqual(prompt.highlight, 3)
+        expected = {-1: 2, -2: 0, -9: 0, 1: 3}
+        for delta, line_id in expected.items():
+            with self.subTest(delta=delta):
+                self.assertEqual(model.move_prompt_highlight(prompt, delta).highlight, line_id)
+
+    def test_highlight_goes_only_to_chain_members(self) -> None:
+        prompt = prompted(make_state("pick a", "pick b", "pick c", "pick d", selection=[0, 2]))
+        self.assertEqual(model.highlight_in_prompt(prompt, 0).highlight, 0)
+        for line_id in (2, 3, 99):
+            with self.subTest(line_id=line_id):
+                self.assertEqual(model.highlight_in_prompt(prompt, line_id), prompt)
+
+    def test_choice_in_the_last_chain_finishes_the_operation(self) -> None:
+        prompt = model.highlight_in_prompt(
+            prompted(make_state("pick a", "pick b", "pick c", selection=[0, 1])), 1
+        )
+        self.assertEqual(lines_of(finished(prompt)), ["fixup a", "fixup -C b", "pick c"])
+
+    def test_choosing_the_root_keeps_its_message(self) -> None:
+        prompt = prompted(make_state("pick a", "pick b", "fixup -C c", "pick d", selection=[0, 1]))
+        self.assertEqual(
+            lines_of(finished(model.highlight_in_prompt(prompt, 3))),
+            ["fixup a", "fixup b", "fixup c", "pick d"],
+        )
+
+    def test_choice_moves_on_to_the_next_chain(self) -> None:
+        first = model.highlight_in_prompt(prompted(make_state(*ABCDE, selection=[0, 2]), EDIT), 0)
+        second = chosen(first)
+        self.assertEqual(second.chain, model.Chain(3, (2, 3)))
+        self.assertEqual(second.highlight, 3)
+        self.assertEqual(lines_of(second.state), ["fixup -c a", "pick b", "fixup c", "pick d", "pick e"])
+        last = finished(model.highlight_in_prompt(second, 2))
+        self.assertEqual(lines_of(last), ["fixup -c a", "pick b", "fixup -c c", "pick d", "pick e"])
+
+    def test_back_returns_to_the_previous_chain_as_it_opened(self) -> None:
+        first = prompted(make_state(*ABCDE, selection=[0, 2]))
+        second = chosen(model.highlight_in_prompt(first, 0))
+        self.assertEqual(model.prompt_back(second), first)
+
+    def test_back_at_the_first_chain_cancels(self) -> None:
+        self.assertIsNone(model.prompt_back(prompted(make_state(*ABCDE, selection=[0, 2]))))
+
+    def test_highlight_and_selection_of_the_list_stay(self) -> None:
+        state = finished(chosen(prompted(make_state(*ABCDE, at=4, selection=[0, 2]))))
+        self.assertEqual(state.highlight, 4)
+        self.assertEqual(state.selection, {0, 2})
+
+
 class InsertTest(unittest.TestCase):
     def test_goes_just_above_highlight(self) -> None:
         state = model.insert_after(make_state("pick a", "pick b", at=1), [BreakLine()])

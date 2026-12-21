@@ -20,6 +20,7 @@ from volucra_rebase_tui.rebase_todo import (
 )
 from volucra_rebase_tui.terminal import Event, Key, Mouse, MouseKind, Resize, Terminal, Tick, Unknown
 from volucra_rebase_tui.ui import (
+    DOUBLE_CLICK_INTERVAL,
     GUTTER_WIDTH,
     HELP,
     MIN_HEIGHT,
@@ -53,6 +54,11 @@ def move(row: int, column: int = 10) -> Mouse:
 def release(row: int, column: int = 10) -> Mouse:
     """A release of the left button at row and column."""
     return Mouse(MouseKind.RELEASE, row, column)
+
+
+def click(row: int, column: int = 10) -> list[Mouse]:
+    """A press and release of the left button at row and column."""
+    return [press(row, column), release(row, column)]
 
 
 def make_state(texts: Sequence[str], at: int = 0, selection: Iterable[int] = ()) -> State:
@@ -153,24 +159,37 @@ class Size:
     width: int
 
 
+@dataclass(frozen=True)
+class Pause:
+    """Time that passes before the next queued event."""
+
+    milliseconds: int
+
+
 class FakeTerminal:
     """Stands in for the terminal: hands out queued events and keeps what the screen showed before each.
 
     It also keeps the timeout of each read. Queue the event for an expired timeout like any other.
+    Its clock stands still except for queued pauses.
     """
 
-    def __init__(self, events: Sequence[Event | Size], height: int, width: int) -> None:
+    def __init__(self, events: Sequence[Event | Size | Pause], height: int, width: int) -> None:
         self.screen = FakeScreen(height, width)
         self.events = list(events)
         self.seen: list[Shown] = []
         self.timeouts: list[int | None] = []
+        self.clock = 0.0
 
     def read_event(self, timeout: int | None = None) -> Event:
         self.seen.append(self.screen.shown())
         self.timeouts.append(timeout)
-        if not self.events:
-            raise AssertionError("the tool waits for more input after the last queued event")
-        event = self.events.pop(0)
+        while True:
+            if not self.events:
+                raise AssertionError("the tool waits for more input after the last queued event")
+            event = self.events.pop(0)
+            if not isinstance(event, Pause):
+                break
+            self.clock += event.milliseconds / 1000
         if isinstance(event, Size):
             self.screen.resize(event.height, event.width)
             return Resize()
@@ -178,11 +197,16 @@ class FakeTerminal:
 
 
 def run_with(
-    state: State, *events: Event | Size, base: Base | None = None, height: int = 12, width: int = 100
+    state: State,
+    *events: Event | Size | Pause,
+    base: Base | None = None,
+    height: int = 12,
+    width: int = 100,
 ) -> tuple[State | None, FakeTerminal]:
     """What run returns for state after events, and the fake terminal it ran on."""
     terminal = FakeTerminal(events, height, width)
-    return run(cast("Terminal", terminal), state, base), terminal
+    with patch("volucra_rebase_tui.ui.monotonic", lambda: terminal.clock):
+        return run(cast("Terminal", terminal), state, base), terminal
 
 
 class UiTestCase(unittest.TestCase):
@@ -344,6 +368,17 @@ class KeyBindingTest(UiTestCase):
                 self.assertNotEqual(expected, start, "The start state must show the command's effect")
                 result, _ = run_with(start, Key(name), Key("q"))
                 self.assertEqual(result, expected)
+
+    def test_c_keys_mark_a_single_commit(self) -> None:
+        for name, action in (("C", Action.FIXUP_KEEP_MESSAGE), ("c", Action.FIXUP_EDIT_MESSAGE)):
+            with self.subTest(key=name):
+                start = commits(6, at=2)
+                result, _ = run_with(start, Key(name), Key("q"))
+                self.assertEqual(result, model.start_message(start, action))
+                assert result is not None
+                self.assertEqual(
+                    result.lines[2].todo, dataclasses.replace(start.lines[2].todo, action=action)
+                )
 
     def test_esc_clears_the_selection(self) -> None:
         start = commits(6, at=2, selection={1, 3})
@@ -580,6 +615,65 @@ class ClickTest(UiTestCase):
         self.assertEqual(result, start)
 
 
+class DoubleClickTest(UiTestCase):
+    def test_double_click_toggles_the_line_in_the_selection(self) -> None:
+        result, _ = run_with(commits(6), *click(3), *click(3), Key("q"))
+        assert result is not None
+        self.assertEqual(result.selection, {3})
+        self.assertEqual(result.highlight, 3)
+        result, _ = run_with(commits(6, selection={3}), *click(3), *click(3), Key("q"))
+        assert result is not None
+        self.assertEqual(result.selection, set())
+
+    def test_each_double_click_toggles_once(self) -> None:
+        result, _ = run_with(commits(6), *click(3), *click(3), *click(3), Key("q"))
+        assert result is not None
+        self.assertEqual(result.selection, {3})
+        result, _ = run_with(commits(6), *click(3), *click(3), *click(3), *click(3), Key("q"))
+        assert result is not None
+        self.assertEqual(result.selection, set())
+
+    def test_double_click_lasts_the_interval(self) -> None:
+        for pause, selection in ((DOUBLE_CLICK_INTERVAL, {3}), (DOUBLE_CLICK_INTERVAL + 1, set())):
+            with self.subTest(pause=pause):
+                result, _ = run_with(commits(6), *click(3), Pause(pause), *click(3), Key("q"))
+                assert result is not None
+                self.assertEqual(result.selection, selection)
+                self.assertEqual(result.highlight, 3)
+
+    def test_presses_on_two_lines_are_no_double_click(self) -> None:
+        result, _ = run_with(commits(6), *click(3), *click(4), Key("q"))
+        assert result is not None
+        self.assertEqual(result.selection, set())
+        self.assertEqual(result.highlight, 4)
+
+    def test_a_press_in_between_ends_the_double_click(self) -> None:
+        # The gutter of another line, and an empty row
+        for between, selection in ((click(2, 0), {2}), (click(8), set())):
+            with self.subTest(between=between):
+                result, _ = run_with(commits(6), *click(3), *between, *click(3), Key("q"))
+                assert result is not None
+                self.assertEqual(result.selection, selection)
+
+    def test_second_press_starts_no_drag(self) -> None:
+        start = commits(6)
+        result, _ = run_with(start, *click(3), press(3), move(5), release(5), Key("q"))
+        assert result is not None
+        self.assertEqual(result.line_ids, start.line_ids)
+        self.assertEqual(result.selection, {3})
+
+    def test_a_drag_is_no_click(self) -> None:
+        result, _ = run_with(commits(6), press(3), move(4), release(4), *click(4), Key("q"))
+        assert result is not None
+        self.assertEqual(result.line_ids, (0, 1, 2, 4, 3, 5))
+        self.assertEqual(result.selection, set())
+
+    def test_double_click_is_no_undo_step(self) -> None:
+        start = commits(6)
+        result, _ = run_with(start, Key("]"), *click(3), *click(3), Key("ctrl+z"), Key("q"))
+        self.assertEqual(result, start)
+
+
 class WheelTest(UiTestCase):
     def test_wheel_moves_the_highlight_one_line(self) -> None:
         start = commits(6, at=2)
@@ -753,6 +847,240 @@ class AutoScrollTest(UiTestCase):
         self.assertEqual(result.line_ids, start.line_ids)
 
 
+KEEP = Action.FIXUP_KEEP_MESSAGE
+EDIT = Action.FIXUP_EDIT_MESSAGE
+PICK = Action.PICK
+FIXUP = Action.FIXUP
+# The start of the question that the status line asks in a message prompt
+QUESTION = "Keep which message"
+
+
+def actions_of(state: State | None) -> list[Action]:
+    """The action of every commit in state, in screen order."""
+    assert state is not None
+    return [line.todo.action for line in state.lines if isinstance(line.todo, CommitLine)]
+
+
+def highlight_row(shown: Shown) -> int:
+    """The row drawn reversed across its last column."""
+    return next(row for row, attributes in enumerate(shown.attributes) if attributes[-1] & curses.A_REVERSE)
+
+
+class MessagePromptTest(UiTestCase):
+    def test_prompt_dims_the_lines_outside_the_chain_and_highlights_its_root(self) -> None:
+        # Lines 1 and 2 fold into line 3
+        _, terminal = run_with(commits(6, selection={1, 2}), Key("C"), Key("esc"), Key("q"))
+        shown = terminal.seen[1]
+        self.assertIn(QUESTION, shown.rows[-1])
+        self.assertNotIn(" of ", shown.rows[-1])
+        for subject in ("subject 00", "subject 04", "subject 05"):
+            self.assertTrue(shown.attributes_of(subject) & curses.A_DIM, subject)
+        for subject in ("subject 01", "subject 02", "subject 03"):
+            self.assertFalse(shown.attributes_of(subject) & curses.A_DIM, subject)
+        self.assertEqual(highlight_row(shown), 3)
+        self.assertIn("fixup", shown.rows[1])
+        closed = terminal.seen[2]
+        self.assertNotIn(QUESTION, closed.rows[-1])
+        self.assertFalse(closed.attributes_of("subject 05") & curses.A_DIM)
+        self.assertEqual(highlight_row(closed), 0)
+
+    def test_arrows_and_k_j_move_only_among_the_chain_members(self) -> None:
+        texts = ["pick 0000000 subject 00", "break", "pick 2222222 subject 02", "pick 3333333 subject 03"]
+        keys = [Key(name) for name in ("up", "k", "k", "down", "j", "j", "up", "up")]
+        result, terminal = run_with(
+            make_state(texts, selection=[0, 2]), Key("C"), *keys, Key("enter"), Key("q")
+        )
+        self.assertEqual(
+            [highlight_row(shown) for shown in terminal.seen[1:10]], [3, 2, 0, 0, 2, 3, 3, 2, 0]
+        )
+        self.assertTrue(terminal.seen[1].attributes_of("break") & curses.A_DIM)
+        self.assertEqual(actions_of(result), [KEEP, FIXUP, PICK])
+
+    def test_enter_keeps_the_message_of_the_highlighted_commit(self) -> None:
+        for name, action in (("C", KEEP), ("c", EDIT)):
+            with self.subTest(key=name):
+                start = commits(6, at=4, selection={1, 2})
+                result, _ = run_with(start, Key(name), Key("up"), Key("enter"), Key("q"))
+                self.assertEqual(actions_of(result), [PICK, FIXUP, action, PICK, PICK, PICK])
+                assert result is not None
+                self.assertEqual(result.highlight, 4)
+                self.assertEqual(result.selection, {1, 2})
+
+    def test_each_chain_gets_its_own_prompt_from_top_to_bottom(self) -> None:
+        # Line 0 folds into line 1, line 2 into line 3
+        events = [Key("c"), Key("up"), Key("enter"), Key("enter"), Key("q")]
+        result, terminal = run_with(commits(6, selection={0, 2}), *events)
+        self.assertEqual(actions_of(result), [EDIT, PICK, FIXUP, PICK, PICK, PICK])
+        first, second = terminal.seen[1], terminal.seen[3]
+        self.assertIn("1 of 2", first.rows[-1])
+        self.assertEqual(highlight_row(first), 1)
+        self.assertTrue(first.attributes_of("subject 02") & curses.A_DIM)
+        self.assertIn("2 of 2", second.rows[-1])
+        self.assertEqual(highlight_row(second), 3)
+        self.assertTrue(second.attributes_of("subject 00") & curses.A_DIM)
+        self.assertIn("fixup -c", second.rows[0])
+
+    def test_ctrl_z_steps_back_to_the_previous_chain_as_it_opened(self) -> None:
+        events = [Key("C"), Key("up"), Key("enter"), Key("ctrl+z"), Key("enter"), Key("enter"), Key("q")]
+        result, terminal = run_with(commits(6, selection={0, 2}), *events)
+        self.assertEqual(terminal.seen[4], terminal.seen[1])
+        self.assertEqual(actions_of(result), [FIXUP, PICK, FIXUP, PICK, PICK, PICK])
+
+    def test_ctrl_z_in_the_first_prompt_cancels(self) -> None:
+        start = commits(6, selection={0, 2})
+        result, terminal = run_with(start, Key("C"), Key("ctrl+z"), Key("q"))
+        self.assertEqual(result, start)
+        self.assertNotIn(QUESTION, terminal.seen[2].rows[-1])
+
+    def test_esc_cancels_the_whole_operation(self) -> None:
+        start = commits(6, at=4, selection={0, 2})
+        for answers in ([], [Key("up"), Key("enter")]):
+            with self.subTest(answers=answers):
+                result, _ = run_with(start, Key("C"), *answers, Key("esc"), Key("q"))
+                self.assertEqual(result, start)
+
+    def test_the_whole_operation_is_one_undo_step(self) -> None:
+        start = commits(6, selection={0, 2})
+        answers = [Key("C"), Key("up"), Key("enter"), Key("enter")]
+        result, _ = run_with(start, *answers, Key("ctrl+z"), Key("q"))
+        self.assertEqual(result, start)
+        # No prompt reopens, so q quits right after the redo
+        result, _ = run_with(start, *answers, Key("ctrl+z"), Key("ctrl+y"), Key("q"))
+        self.assertEqual(actions_of(result), [KEEP, PICK, FIXUP, PICK, PICK, PICK])
+
+    def test_targets_without_a_chain_to_ask_get_no_prompt(self) -> None:
+        start = commits(3, selection={1, 2})
+        result, terminal = run_with(start, Key("C"), Key("ctrl+z"), Key("q"))
+        self.assertNotIn(QUESTION, terminal.seen[1].rows[-1])
+        self.assertIn("fixup", terminal.seen[1].rows[2])
+        self.assertEqual(result, start)
+
+    def test_other_input_does_nothing_in_the_prompt(self) -> None:
+        start = commits(6, selection={1, 2})
+        ignored = [
+            Key("d"),
+            Key("q"),
+            Key("]"),
+            Key("C"),
+            Key(" "),
+            Key("pagedown"),
+            Key("a"),
+            Key("ctrl+y"),
+        ]
+        events = [Key("C"), *ignored, Unknown("\x1b[99~"), Size(10, 80), Key("enter"), Key("q")]
+        result, _ = run_with(start, *events)
+        assert result is not None
+        self.assertEqual(result.line_ids, start.line_ids)
+        self.assertEqual(result.selection, {1, 2})
+        self.assertEqual(actions_of(result), [PICK, FIXUP, FIXUP, PICK, PICK, PICK])
+
+    def test_view_follows_the_prompt_highlight_and_returns_afterwards(self) -> None:
+        # Lines 2 to 18 fold into line 19 already
+        texts = [
+            f"{'pick' if i in (0, 1, 19) else 'fixup'} {i:07d}abcdef subject {i:02d}" for i in range(20)
+        ]
+        start = make_state(texts, selection=[0, 1])
+        _, terminal = run_with(start, Key("C"), Key("up"), Key("esc"), Key("q"), base=BASE, height=8)
+        opened = terminal.seen[1]
+        self.assertTrue(opened.attributes_of("subject 19") & curses.A_REVERSE)
+        opened.row_of("Base subject")
+        self.assertTrue(terminal.seen[2].attributes_of("subject 18") & curses.A_REVERSE)
+        self.assertIn("subject 00", terminal.seen[3].rows[0])
+
+    def test_question_mark_shows_the_help_and_returns_to_the_prompt(self) -> None:
+        start = commits(6, selection={1, 2})
+        result, terminal = run_with(start, Key("C"), Key("?"), Key("q"), Key("enter"), Key("q"))
+        terminal.seen[2].row_of("Key bindings")
+        self.assertEqual(terminal.seen[3], terminal.seen[1])
+        self.assertEqual(actions_of(result), [PICK, FIXUP, FIXUP, PICK, PICK, PICK])
+
+
+class PromptMouseTest(UiTestCase):
+    # Lines 1 and 2 fold into line 3 in the prompts that commits(6, selection={1, 2}) opens
+
+    def test_click_highlights_a_chain_member_and_enter_keeps_its_message(self) -> None:
+        result, terminal = run_with(
+            commits(6, selection={1, 2}), Key("C"), *click(1), Key("enter"), Key("q")
+        )
+        self.assertEqual(highlight_row(terminal.seen[2]), 1)
+        self.assertEqual(actions_of(result), [PICK, KEEP, FIXUP, PICK, PICK, PICK])
+        assert result is not None
+        self.assertEqual(result.selection, {1, 2})
+
+    def test_click_in_the_gutter_highlights_without_selecting(self) -> None:
+        result, _ = run_with(commits(6, selection={1, 2}), Key("C"), *click(2, 0), Key("enter"), Key("q"))
+        self.assertEqual(actions_of(result), [PICK, FIXUP, KEEP, PICK, PICK, PICK])
+        assert result is not None
+        self.assertEqual(result.selection, {1, 2})
+
+    def test_clicks_outside_the_chain_change_nothing(self) -> None:
+        # Lines outside the chain, the gutter of one, the base line, an empty row and the status line
+        clicks = [*click(0), *click(0), *click(4), *click(5, 0), *click(6), *click(8), *click(11)]
+        events = [Key("C"), *clicks, Key("enter"), Key("q")]
+        result, terminal = run_with(commits(6, selection={1, 2}), *events, base=BASE)
+        for shown in terminal.seen[1:-1]:
+            self.assertEqual(highlight_row(shown), 3)
+        self.assertEqual(actions_of(result), [PICK, FIXUP, FIXUP, PICK, PICK, PICK])
+        assert result is not None
+        self.assertEqual(result.selection, {1, 2})
+
+    def test_double_click_keeps_the_message(self) -> None:
+        for pause in (0, DOUBLE_CLICK_INTERVAL):
+            with self.subTest(pause=pause):
+                events = [Key("C"), *click(1), Pause(pause), *click(1), Key("q")]
+                result, _ = run_with(commits(6, selection={1, 2}), *events)
+                self.assertEqual(actions_of(result), [PICK, KEEP, FIXUP, PICK, PICK, PICK])
+
+    def test_slow_clicks_are_no_double_click(self) -> None:
+        start = commits(6, selection={1, 2})
+        events = [Key("C"), *click(1), Pause(DOUBLE_CLICK_INTERVAL + 1), *click(1), Key("esc"), Key("q")]
+        result, terminal = run_with(start, *events)
+        self.assertIn(QUESTION, terminal.seen[5].rows[-1])
+        self.assertEqual(result, start)
+
+    def test_presses_on_two_lines_are_no_double_click(self) -> None:
+        start = commits(6, selection={1, 2})
+        for clicks in ([*click(1), *click(2)], [*click(1), *click(0), *click(1)]):
+            with self.subTest(clicks=clicks):
+                result, terminal = run_with(start, Key("C"), *clicks, Key("esc"), Key("q"))
+                self.assertIn(QUESTION, terminal.seen[-2].rows[-1])
+                self.assertEqual(result, start)
+
+    def test_double_click_moves_on_to_the_next_chain(self) -> None:
+        # Line 0 folds into line 1, line 2 into line 3
+        events = [Key("c"), *click(0), *click(0), *click(2), *click(2), Key("q")]
+        result, terminal = run_with(commits(6, selection={0, 2}), *events)
+        self.assertIn("2 of 2", terminal.seen[5].rows[-1])
+        self.assertEqual(actions_of(result), [EDIT, PICK, EDIT, PICK, PICK, PICK])
+
+    def test_a_choice_ends_the_double_click(self) -> None:
+        # Back in the first prompt, the next press on the same line is a click of its own
+        start = commits(6, selection={0, 2})
+        events = [Key("C"), *click(0), Key("enter"), Key("ctrl+z"), *click(0), Key("esc"), Key("q")]
+        result, terminal = run_with(start, *events)
+        self.assertIn("1 of 2", terminal.seen[-2].rows[-1])
+        self.assertEqual(result, start)
+
+    def test_wheel_moves_the_highlight_among_the_chain_members(self) -> None:
+        texts = ["pick 0000000 subject 00", "break", "pick 2222222 subject 02", "pick 3333333 subject 03"]
+        events = [Key("C"), WHEEL_UP, WHEEL_UP, WHEEL_UP, WHEEL_DOWN, Key("enter"), Key("q")]
+        result, terminal = run_with(make_state(texts, selection=[0, 2]), *events)
+        self.assertEqual([highlight_row(shown) for shown in terminal.seen[1:6]], [3, 2, 0, 0, 2])
+        self.assertEqual(actions_of(result), [FIXUP, KEEP, PICK])
+
+    def test_press_and_move_drag_nothing(self) -> None:
+        start = commits(6, selection={1, 2})
+        result, _ = run_with(start, Key("C"), press(1), move(4), release(4), Key("enter"), Key("q"))
+        assert result is not None
+        self.assertEqual(result.line_ids, start.line_ids)
+        self.assertEqual(actions_of(result), [PICK, KEEP, FIXUP, PICK, PICK, PICK])
+
+    def test_clicks_do_nothing_in_a_small_window(self) -> None:
+        events = [Key("C"), *click(1), *click(1), Key("enter"), Key("q")]
+        result, _ = run_with(commits(6, selection={1, 2}), *events, width=MIN_WIDTH - 1)
+        self.assertEqual(actions_of(result), [PICK, FIXUP, FIXUP, PICK, PICK, PICK])
+
+
 class MinimumSizeTest(UiTestCase):
     def test_smaller_window_shows_only_a_message(self) -> None:
         for height, width in ((MIN_HEIGHT - 1, MIN_WIDTH), (MIN_HEIGHT, MIN_WIDTH - 1)):
@@ -799,7 +1127,18 @@ class MinimumSizeTest(UiTestCase):
         start = commits(6, at=2, selection={1})
         drop = [press(0), move(1), move(5), Tick(), release(5)]
         cancel = [press(2), move(0), Tick(), Key("esc"), release(0)]
-        events = [*drop, *cancel, press(1, 0), WHEEL_DOWN, Key("a"), Key("y")]
+        events = [*drop, *cancel, press(1, 0), *click(2), *click(2), WHEEL_DOWN, Key("a"), Key("y")]
+        for height in range(1, MIN_HEIGHT + 3):
+            for width in range(1, MIN_WIDTH + 3):
+                with self.subTest(height=height, width=width):
+                    result, _ = run_with(start, *events, base=BASE, height=height, width=width)
+                    self.assertIsNone(result)
+
+    def test_any_size_takes_prompt_input_without_errors(self) -> None:
+        start = commits(6, at=2, selection={0, 2})
+        answers = [Key("C"), Key("up"), Key("enter"), Key("ctrl+z"), Key("down"), Key("enter"), Key("enter")]
+        mouse = [Key("C"), WHEEL_UP, WHEEL_DOWN, *click(0), *click(1), *click(1)]
+        events = [*answers, *mouse, Key("C"), Key("?"), Key("q"), Key("esc"), Key("a"), Key("y")]
         for height in range(1, MIN_HEIGHT + 3):
             for width in range(1, MIN_WIDTH + 3):
                 with self.subTest(height=height, width=width):

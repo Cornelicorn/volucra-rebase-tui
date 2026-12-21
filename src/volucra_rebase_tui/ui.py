@@ -1,25 +1,32 @@
 import curses
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from time import monotonic
 from typing import assert_never
 
 from .model import (
     History,
+    Prompt,
     State,
+    choose_in_prompt,
     clear_selection,
     delete_or_drop,
     drag_to,
     extend_selection,
     highlight,
     highlight_first,
+    highlight_in_prompt,
     highlight_last,
     insert_after,
     move_down,
     move_highlight,
+    move_prompt_highlight,
     move_to_bottom,
     move_to_top,
     move_up,
+    prompt_back,
     set_action,
+    start_message,
     toggle_selection,
     validate,
 )
@@ -53,6 +60,8 @@ DOWN_ARROW = "\N{DOWNWARDS ARROW}"
 
 # Milliseconds between two steps of auto-scroll during a drag
 SCROLL_INTERVAL = 50
+# Milliseconds within which a second press on the same line makes a double-click
+DOUBLE_CLICK_INTERVAL = 400
 
 # Color codes
 SELECTED = 1
@@ -85,6 +94,9 @@ COMMANDS: dict[str, Callable[[State], State]] = {
     "b": lambda state: insert_after(state, [BreakLine()]),
 }
 
+# The keys that mark fixups which keep their message, with the action each sets
+MESSAGE_KEYS = {"C": Action.FIXUP_KEEP_MESSAGE, "c": Action.FIXUP_EDIT_MESSAGE}
+
 # Keys and what they do, as the help screen lists them
 HELP: list[tuple[str, str]] = [
     (f"{UP_ARROW}/{DOWN_ARROW}, k/j", "Move the highlight"),
@@ -92,6 +104,7 @@ HELP: list[tuple[str, str]] = [
     ("Home/End", "Move the highlight to the first / last line"),
     ("Click", "Highlight a line"),
     ("Click in the gutter", "Toggle the line in the selection"),
+    ("Double-click", "Toggle the line in the selection"),
     ("Wheel", "Move the highlight"),
     (f"Shift+{UP_ARROW}/{DOWN_ARROW}", "Extend the selection"),
     ("Space", "Toggle the highlighted line in the selection"),
@@ -100,6 +113,9 @@ HELP: list[tuple[str, str]] = [
     ("{ / }, Alt+Home/End", "Move the selection, or the highlighted line, to the top / bottom"),
     ("Drag", "Move the dragged line, or the selection if it is selected"),
     ("p r e s f", "Set pick, reword, edit, squash, fixup"),
+    ("C / c", "Set fixup -C / fixup -c, with a message prompt for several commits"),
+    ("Enter, double-click", "In a message prompt, keep the message of the highlighted commit"),
+    ("Ctrl+Z / Esc", "In a message prompt, step back / cancel"),
     ("d", "Set drop, or delete a line that isn't a commit"),
     ("b", "Insert a break after the highlighted line"),
     ("Ctrl+Z / Ctrl+Y", "Undo / redo"),
@@ -123,6 +139,23 @@ class Drag:
     line_id: int
     row: int
     preview: State | None = None
+
+
+@dataclass(frozen=True)
+class Click:
+    """A press of the left button on a line, at a time in seconds from monotonic"""
+
+    line_id: int
+    time: float
+
+
+def is_double_click(previous: Click | None, click: Click) -> bool:
+    """Whether click follows previous on the same line soon enough to make a double-click"""
+    return (
+        previous is not None
+        and previous.line_id == click.line_id
+        and click.time - previous.time <= DOUBLE_CLICK_INTERVAL / 1000
+    )
 
 
 def selected_attributes() -> int:
@@ -155,6 +188,17 @@ def scroll_offset(offset: int, index: int, rows: int, total: int) -> int:
     if index >= offset + rows:
         return index - rows + 1
     return max(0, min(offset, total - rows))
+
+
+def view_offset(offset: int, state: State, rows: int, base: Base | None) -> int:
+    """The first line to show, as near offset as possible, with the highlight of state among rows lines"""
+    number_of_lines = len(state.lines) if base is None else len(state.lines) + 1
+    index = 0 if state.highlight is None else state.index_of(state.highlight)
+    offset = scroll_offset(offset, index, rows, number_of_lines)
+    if base is not None and index == len(state.lines) - 1:
+        # On the oldest line, allow scroll so the base line becomes visible
+        offset = scroll_offset(offset, index + 1, rows, number_of_lines)
+    return offset
 
 
 def autoscroll_offset(offset: int, row: int, rows: int, total: int) -> int:
@@ -209,8 +253,15 @@ def draw_too_small(screen: curses.window) -> None:
     screen.refresh()
 
 
-def draw(screen: curses.window, state: State, offset: int, message: str, base: Base | None) -> None:
-    """Present state on screen"""
+def draw(
+    screen: curses.window,
+    state: State,
+    offset: int,
+    message: str,
+    base: Base | None,
+    focus: tuple[int, ...] | None = None,
+) -> None:
+    """Present state on screen, with the lines outside focus dimmed if focus is given"""
     if too_small(screen):
         draw_too_small(screen)
         return
@@ -221,6 +272,8 @@ def draw(screen: curses.window, state: State, offset: int, message: str, base: B
         attributes = 0
         if state.highlight == line.id:
             attributes |= curses.A_REVERSE
+        if focus is not None and line.id not in focus:
+            attributes |= curses.A_DIM
         if line.id in state.selection:
             attributes |= selected_attributes()
             screen.addnstr(row, 0, SELECTION_MARK, GUTTER_WIDTH, selected_attributes())
@@ -281,6 +334,58 @@ def confirm(terminal: Terminal, state: State, offset: int, question: str, base: 
                 pass
 
 
+def prompt_question(prompt: Prompt) -> str:
+    """The question the status line asks in prompt"""
+    count = len(prompt.chains)
+    progress = f" ({len(prompt.states)} of {count})" if count > 1 else ""
+    return f"Keep which message{progress}? Enter chooses, Esc cancels"
+
+
+def run_prompt(terminal: Terminal, prompt: Prompt, offset: int, base: Base | None) -> State | None:
+    """The state once the user has answered prompt and the ones after it, or None if the user cancels"""
+    click: Click | None = None
+    while True:
+        # The list shows the prompt's highlight in place of its own
+        shown = replace(prompt.state, highlight=prompt.highlight)
+        rows = terminal.screen.getmaxyx()[0] - 1
+        offset = view_offset(offset, shown, rows, base)
+        draw(terminal.screen, shown, offset, prompt_question(prompt), base, prompt.chain.members)
+        choose = False
+        match terminal.read_event():
+            case Key("up") | Key("k") | Mouse(MouseKind.WHEEL_UP, _, _):
+                prompt = move_prompt_highlight(prompt, -1)
+            case Key("down") | Key("j") | Mouse(MouseKind.WHEEL_DOWN, _, _):
+                prompt = move_prompt_highlight(prompt, 1)
+            case Key("enter"):
+                choose = True
+            case Mouse(MouseKind.PRESS, row, _) if not too_small(terminal.screen):
+                line_id = line_at(prompt.state, offset, rows, row)
+                # A press anywhere else ends a double-click
+                last_click, click = click, None
+                if line_id is not None and line_id in prompt.chain.members:
+                    click = Click(line_id, monotonic())
+                    prompt = highlight_in_prompt(prompt, line_id)
+                    choose = is_double_click(last_click, click)
+            case Key("ctrl+z"):
+                previous = prompt_back(prompt)
+                if previous is None:
+                    return None
+                prompt = previous
+            case Key("esc"):
+                return None
+            case Key("?"):
+                show_help(terminal)
+            case _:
+                pass
+        if choose:
+            # Each double-click chooses once
+            click = None
+            result = choose_in_prompt(prompt)
+            if isinstance(result, State):
+                return result
+            prompt = result
+
+
 def run(terminal: Terminal, state: State, base: Base | None) -> State | None:
     """The state after the user has edited state, or None if the user aborts"""
     history = History(state)
@@ -293,6 +398,7 @@ def run(terminal: Terminal, state: State, base: Base | None) -> State | None:
     offset = 0
     message = ""
     drag: Drag | None = None
+    click: Click | None = None
     while True:
         state = history.current
         rows = terminal.screen.getmaxyx()[0] - 1
@@ -306,12 +412,7 @@ def run(terminal: Terminal, state: State, base: Base | None) -> State | None:
             if scrolled != offset and not too_small(terminal.screen):
                 timeout = SCROLL_INTERVAL
         else:
-            index = 0 if state.highlight is None else state.index_of(state.highlight)
-            # calculate which section of lines to show given the current highlight
-            offset = scroll_offset(offset, index, rows, number_of_lines)
-            if base is not None and index == len(state.lines) - 1:
-                # On the oldest line, allow scroll so the base line becomes visible
-                offset = scroll_offset(offset, index + 1, rows, number_of_lines)
+            offset = view_offset(offset, state, rows, base)
         draw(terminal.screen, shown, offset, message, base)
         event = terminal.read_event(timeout)
         message = ""
@@ -321,6 +422,8 @@ def run(terminal: Terminal, state: State, base: Base | None) -> State | None:
                 if drag.preview is not None or row != drag.row:
                     position = drop_position(offset, row, rows)
                     drag = Drag(drag.line_id, row, drag_to(state, drag.line_id, position))
+                    # A drag is no click
+                    click = None
             case Tick() if drag is not None and drag.preview is not None:
                 # The list moves under the pointer, and the line with it
                 offset = autoscroll_offset(offset, drag.row, rows, number_of_lines)
@@ -354,6 +457,13 @@ def run(terminal: Terminal, state: State, base: Base | None) -> State | None:
                 history.redo()
             case Key(name) if name in COMMANDS:
                 history.apply(COMMANDS[name](state))
+            case Key(name) if name in MESSAGE_KEYS:
+                result = start_message(state, MESSAGE_KEYS[name])
+                if isinstance(result, Prompt):
+                    result = run_prompt(terminal, result, offset, base)
+                # The whole operation is one undo step
+                if result is not None:
+                    history.apply(result)
             case Mouse(MouseKind.WHEEL_UP | MouseKind.WHEEL_DOWN, _, _):
                 delta = -1 if event.kind is MouseKind.WHEEL_UP else 1
                 history.apply(move_highlight(state, delta))
@@ -363,11 +473,20 @@ def run(terminal: Terminal, state: State, base: Base | None) -> State | None:
                     continue
 
                 line_id = line_at(state, offset, rows, row)
-                if line_id is not None:
-                    if column < GUTTER_WIDTH:
-                        history.apply(toggle_selection(state, line_id))
-                    else:
-                        history.apply(highlight(state, line_id))
-                        drag = Drag(line_id, row)
+                # A press anywhere else ends a double-click
+                last_click, click = click, None
+                if line_id is None:
+                    continue
+                if column < GUTTER_WIDTH:
+                    history.apply(toggle_selection(state, line_id))
+                    continue
+                click = Click(line_id, monotonic())
+                if is_double_click(last_click, click):
+                    # Each double-click toggles once
+                    click = None
+                    history.apply(toggle_selection(state, line_id))
+                else:
+                    history.apply(highlight(state, line_id))
+                    drag = Drag(line_id, row)
             case _:
                 pass
