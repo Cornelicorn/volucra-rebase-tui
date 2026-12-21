@@ -214,11 +214,15 @@ class EndToEndTest(unittest.TestCase):
         if prefix not in (SGR_MOUSE, X10_MOUSE):
             self.skipTest(f"Unknown mouse format {prefix!r} for {TERM}")
         rebase = self.rebase()
-        # Fifth from the top row down to the third
-        events = [(MouseKind.PRESS, 0), (MouseKind.MOVE, 1), (MouseKind.MOVE, 2), (MouseKind.RELEASE, 2)]
-        rebase.send(b"".join(mouse(prefix, kind, row) for kind, row in events) + b"q")
+        # curses gathers mouse events that arrive together into one gesture and reports only the last one.
+        # So the press comes on its own, as from a hand on a real mouse, and the highlight moving onto
+        # Fourth shows that the tool has read it.
+        rebase.send(mouse(prefix, MouseKind.PRESS, 1))
+        rebase.wait_for(b"Fourth")
+        # A move or a release ends such a gesture, so the rest can come at once: Fourth one row down
+        rebase.send(mouse(prefix, MouseKind.MOVE, 2) + mouse(prefix, MouseKind.RELEASE, 2) + b"q")
         self.assertEqual(rebase.finish(), 0, rebase.output[-2000:])
-        self.assertEqual(self.subjects(), ["Fourth", "Third", "Fifth", "Second", "First", "Base"])
+        self.assertEqual(self.subjects(), ["Fifth", "Third", "Fourth", "Second", "First", "Base"])
 
 
 if __name__ == "__main__":
