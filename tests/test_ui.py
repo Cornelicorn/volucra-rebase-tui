@@ -4,6 +4,7 @@ import os
 import unittest
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import cast
 from unittest.mock import patch
 
@@ -29,8 +30,11 @@ from volucra_rebase_tui.ui import (
     SCROLL_INTERVAL,
     TOO_SMALL,
     Base,
+    Settings,
     autoscroll_offset,
     drop_position,
+    item_file_text,
+    items_from_file,
     line_at,
     pager_environment,
     row_text,
@@ -168,15 +172,27 @@ class Pause:
     milliseconds: int
 
 
+@dataclass(frozen=True)
+class Edit:
+    """What the next program writes into the file named by its last argument, and its exit status.
+
+    With text None, the program removes the file instead.
+    """
+
+    text: str | None
+    status: int = 0
+
+
 class FakeTerminal:
     """Stands in for the terminal: hands out queued events and keeps what the screen showed before each.
 
     It also keeps the timeout of each read. Queue the event for an expired timeout like any other.
-    Its clock stands still except for queued pauses. Programs don't run; it keeps their arguments and
-    environments instead.
+    Its clock stands still except for queued pauses. Programs don't run; it keeps their arguments,
+    environments and, for an editor, the text it got. An editor writes the queued edit if one is next
+    in the queue, and otherwise exits without writing.
     """
 
-    def __init__(self, events: Sequence[Event | Size | Pause], height: int, width: int) -> None:
+    def __init__(self, events: Sequence[Event | Size | Pause | Edit], height: int, width: int) -> None:
         self.screen = FakeScreen(height, width)
         self.events = list(events)
         self.seen: list[Shown] = []
@@ -184,11 +200,24 @@ class FakeTerminal:
         self.clock = 0.0
         self.programs: list[list[str]] = []
         self.environments: list[Mapping[str, str] | None] = []
+        self.edited: list[str] = []
 
     def run_program(self, args: Sequence[str], env: Mapping[str, str] | None = None) -> int:
         self.programs.append(list(args))
         self.environments.append(env)
-        return 0
+        if args[0] != "sh":
+            return 0
+        path = Path(args[-1])
+        self.edited.append(path.read_text())
+        if not self.events or not isinstance(self.events[0], Edit):
+            return 0
+        edit = self.events.pop(0)
+        assert isinstance(edit, Edit)
+        if edit.text is None:
+            path.unlink()
+        else:
+            path.write_text(edit.text)
+        return edit.status
 
     def read_event(self, timeout: int | None = None) -> Event:
         self.seen.append(self.screen.shown())
@@ -197,6 +226,8 @@ class FakeTerminal:
             if not self.events:
                 raise AssertionError("the tool waits for more input after the last queued event")
             event = self.events.pop(0)
+            if isinstance(event, Edit):
+                raise AssertionError(f"no editor ran for {event}")
             if not isinstance(event, Pause):
                 break
             self.clock += event.milliseconds / 1000
@@ -206,17 +237,22 @@ class FakeTerminal:
         return event
 
 
+# git's comment string and an editor that is only a name
+SETTINGS = Settings("#", "edit")
+
+
 def run_with(
     state: State,
-    *events: Event | Size | Pause,
+    *events: Event | Size | Pause | Edit,
     base: Base | None = None,
     height: int = 12,
     width: int = 100,
+    settings: Settings = SETTINGS,
 ) -> tuple[State | None, FakeTerminal]:
     """What run returns for state after events, and the fake terminal it ran on."""
     terminal = FakeTerminal(events, height, width)
     with patch("volucra_rebase_tui.ui.monotonic", lambda: terminal.clock):
-        return run(cast("Terminal", terminal), state, base), terminal
+        return run(cast("Terminal", terminal), state, base, settings), terminal
 
 
 class UiTestCase(unittest.TestCase):
@@ -443,6 +479,112 @@ class GitShowTest(UiTestCase):
         prompt = [Key("C"), Key("right"), Key("enter")]
         _, terminal = run_with(commits(6, selection={1, 2}), *drag, *prompt, Key("q"))
         self.assertEqual(terminal.programs, [])
+
+
+def execs(*texts: str) -> list[CommandLine]:
+    """exec lines with texts, in todo order."""
+    return [CommandLine(Command.EXEC, text) for text in texts]
+
+
+class ItemFileTest(unittest.TestCase):
+    def test_comment_on_top_then_one_text_per_line(self) -> None:
+        text = item_file_text(Command.EXEC, ["make", "make test"], ";")
+        *header, first, second = text.splitlines()
+        self.assertTrue(header)
+        for line in header:
+            self.assertTrue(line.startswith(";"), line)
+        self.assertIn("exec", header[0])
+        self.assertEqual((first, second), ("make", "make test"))
+        self.assertTrue(text.endswith("\n"))
+
+    def test_texts_come_back_in_the_order_written(self) -> None:
+        texts = ["make", "make test", "echo '#1'"]
+        self.assertEqual(items_from_file(item_file_text(Command.EXEC, texts, "#"), "#"), texts)
+
+    def test_empty_lines_comments_and_surrounding_spaces_are_left_out(self) -> None:
+        text = "  make  \n\n# a comment\n  # an indented comment\n\tmake test\n"
+        self.assertEqual(items_from_file(text, "#"), ["make", "make test"])
+
+    def test_comments_start_with_the_comment_string(self) -> None:
+        self.assertEqual(items_from_file("// ignored\n# kept\n", "//"), ["# kept"])
+
+
+class InsertExecTest(UiTestCase):
+    def test_x_inserts_what_the_editor_writes_after_the_highlighted_line(self) -> None:
+        start = commits(3, at=1)
+        result, terminal = run_with(start, Key("x"), Edit("make test\n"), Key("q"))
+        self.assertEqual(result, model.insert_after(start, execs("make test")))
+        self.assertEqual(terminal.edited, [item_file_text(Command.EXEC, [], "#")])
+
+    def test_editor_runs_through_the_shell_with_its_arguments(self) -> None:
+        settings = Settings("#", "code --wait")
+        _, terminal = run_with(commits(3), Key("x"), Edit("make"), Key("q"), settings=settings)
+        sh, option, script, name, path = terminal.programs[0]
+        self.assertEqual([sh, option, script, name], ["sh", "-c", 'code --wait "$@"', "code --wait"])
+        self.assertFalse(Path(path).exists())
+
+    def test_each_line_becomes_an_exec_line_and_the_first_gets_the_highlight(self) -> None:
+        start = commits(3, at=1)
+        result, _ = run_with(start, Key("x"), Edit("make\n\n# a comment\n  make test \n"), Key("q"))
+        self.assertEqual(result, model.insert_after(start, execs("make", "make test")))
+
+    def test_comment_string_comes_from_git(self) -> None:
+        start = commits(3)
+        events = [Key("x"), Edit("; ignored\n# kept\n"), Key("q")]
+        result, terminal = run_with(start, *events, settings=Settings(";", "edit"))
+        self.assertEqual(result, model.insert_after(start, execs("# kept")))
+        self.assertTrue(terminal.edited[0].startswith(";"))
+
+    def test_empty_text_or_an_editor_error_cancels(self) -> None:
+        start = commits(3, at=1)
+        cases = ([Edit("")], [Edit("# only a comment\n\n")], [Edit("make", status=1)], [Edit(None)], [])
+        for edits in cases:
+            with self.subTest(edits=edits):
+                result, terminal = run_with(start, Key("x"), *edits, Key("q"))
+                self.assertEqual(result, start)
+                self.assertEqual(len(terminal.programs), 1)
+
+    def test_insert_into_an_empty_list(self) -> None:
+        result, _ = run_with(make_state([]), Key("x"), Edit("make"), Key("q"))
+        self.assertEqual(result, model.insert_after(make_state([]), execs("make")))
+
+    def test_insert_is_one_undo_step(self) -> None:
+        start = commits(3, at=1)
+        result, _ = run_with(start, Key("x"), Edit("make\nmake test"), Key("ctrl+z"), Key("q"))
+        self.assertEqual(result, start)
+
+
+class EditExecTest(UiTestCase):
+    START = ("pick 1111111 newer", "exec make", "pick 2222222 older")
+
+    def test_enter_opens_the_command_in_the_editor(self) -> None:
+        start = make_state(self.START, at=1)
+        result, terminal = run_with(start, Key("enter"), Edit("make lint\n"), Key("q"))
+        self.assertEqual(terminal.edited, [item_file_text(Command.EXEC, ["make"], "#")])
+        self.assertEqual(result, model.replace_line(start, 1, execs("make lint")))
+
+    def test_first_line_replaces_the_command_and_the_rest_follow_it(self) -> None:
+        start = make_state(self.START, at=1)
+        result, _ = run_with(start, Key("enter"), Edit("make lint\nmake test\n"), Key("q"))
+        self.assertEqual(result, model.replace_line(start, 1, execs("make lint", "make test")))
+        assert result is not None
+        self.assertEqual(result.highlight, 1)
+
+    def test_empty_text_or_an_editor_error_keeps_the_old_command(self) -> None:
+        start = make_state(self.START, at=1)
+        for edit in (Edit(""), Edit("make lint", status=1)):
+            with self.subTest(edit=edit):
+                result, _ = run_with(start, Key("enter"), edit, Key("q"))
+                self.assertEqual(result, start)
+
+    def test_right_arrow_does_not_edit(self) -> None:
+        _, terminal = run_with(make_state(self.START, at=1), Key("right"), Key("q"))
+        self.assertEqual(terminal.programs, [])
+
+    def test_edit_is_one_undo_step(self) -> None:
+        start = make_state(self.START, at=1)
+        result, _ = run_with(start, Key("enter"), Edit("make lint\nmake test"), Key("ctrl+z"), Key("q"))
+        self.assertEqual(result, start)
 
 
 class PagerEnvironmentTest(unittest.TestCase):
@@ -812,9 +954,10 @@ class DragAndDropTest(UiTestCase):
 
     def test_other_input_waits_until_the_drag_ends(self) -> None:
         start = commits(6)
-        waiting = [Key("d"), Key("q"), WHEEL_DOWN, Mouse(MouseKind.RIGHT_PRESS, 4, 10)]
-        result, _ = run_with(start, press(0), move(2), *waiting, release(2), Key("q"))
+        waiting = [Key("d"), Key("q"), Key("x"), WHEEL_DOWN, Mouse(MouseKind.RIGHT_PRESS, 4, 10)]
+        result, terminal = run_with(start, press(0), move(2), *waiting, release(2), Key("q"))
         self.assertEqual(result, model.drag_to(start, 0, 2))
+        self.assertEqual(terminal.programs, [])
 
     def test_press_during_a_drag_drops_it(self) -> None:
         start = commits(6)
@@ -1011,9 +1154,11 @@ class MessagePromptTest(UiTestCase):
             Key("pagedown"),
             Key("a"),
             Key("ctrl+y"),
+            Key("x"),
         ]
         events = [Key("C"), *ignored, Unknown("\x1b[99~"), Size(10, 80), Key("enter"), Key("q")]
-        result, _ = run_with(start, *events)
+        result, terminal = run_with(start, *events)
+        self.assertEqual(terminal.programs, [])
         assert result is not None
         self.assertEqual(result.line_ids, start.line_ids)
         self.assertEqual(result.selection, {1, 2})

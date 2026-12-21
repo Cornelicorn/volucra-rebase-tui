@@ -8,21 +8,28 @@ from typing import Self
 from unittest.mock import patch
 
 from volucra_rebase_tui import model
-from volucra_rebase_tui.cli import get_abbreviation, get_base, get_comment_string, git_log, main
+from volucra_rebase_tui.cli import get_abbreviation, get_base, get_comment_string, get_editor, git_log, main
 from volucra_rebase_tui.model import State
 from volucra_rebase_tui.rebase_todo import Action
 from volucra_rebase_tui.terminal import Terminal
-from volucra_rebase_tui.ui import Base
+from volucra_rebase_tui.ui import Base, Settings
 
 FULL_HASH = "0123456789abcdef0123456789abcdef01234567"
 
 
 class FakeGit:
-    """Stands in for call_git: answers git config from config and git log from commits."""
+    """Stands in for call_git: answers git config from config, git log from commits and git var from
+    variables."""
 
-    def __init__(self, config: dict[str, str] | None = None, commits: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        config: dict[str, str] | None = None,
+        commits: dict[str, str] | None = None,
+        variables: dict[str, str] | None = None,
+    ) -> None:
         self.config = config or {}
         self.commits = commits or {}
+        self.variables = variables or {}
         self.calls: list[tuple[str, ...]] = []
 
     def __call__(self, *args: str) -> str | None:
@@ -31,6 +38,8 @@ class FakeGit:
             return self.config.get(args[-1])
         if args[0] == "log":
             return self.commits.get(args[-1])
+        if args[0] == "var":
+            return self.variables.get(args[-1])
         raise AssertionError(f"Unexpected git call: {args}")
 
 
@@ -131,6 +140,14 @@ class GitConfigTest(CliTestCase):
             with self.subTest(config=config), patch("volucra_rebase_tui.cli.call_git", FakeGit(config)):
                 self.assertEqual(get_abbreviation(), expected)
 
+    def test_editor_comes_from_git_var(self) -> None:
+        self.use_git(FakeGit(variables={"GIT_EDITOR": "code --wait"}))
+        self.assertEqual(get_editor(), "code --wait")
+
+    def test_editor_falls_back_to_vi_where_git_has_none(self) -> None:
+        self.use_git(FakeGit())
+        self.assertEqual(get_editor(), "vi")
+
 
 class MainTest(CliTestCase):
     def setUp(self) -> None:
@@ -139,14 +156,16 @@ class MainTest(CliTestCase):
         self.enterContext(patch("sys.argv", ["volucra-rebase-tui", str(self.todo_file)]))
         self.attach_tty = self.enterContext(patch("volucra_rebase_tui.cli.attach_tty"))
         self.enterContext(patch("volucra_rebase_tui.cli.Terminal", FakeTerminal))
-        self.received: list[tuple[State, Base | None]] = []
+        self.received: list[tuple[State, Base | None, Settings]] = []
 
     def run_returning(self, edit: Callable[[State], State | None]) -> None:
         """Let the UI answer with edit applied to the state it gets."""
 
-        def fake_run(terminal: Terminal, state: State, base: Base | None) -> State | None:
+        def fake_run(
+            terminal: Terminal, state: State, base: Base | None, settings: Settings
+        ) -> State | None:
             self.assertIsInstance(terminal, FakeTerminal)
-            self.received.append((state, base))
+            self.received.append((state, base, settings))
             return edit(state)
 
         self.enterContext(patch("volucra_rebase_tui.cli.run", fake_run))
@@ -175,6 +194,15 @@ class MainTest(CliTestCase):
         self.run_returning(lambda state: state)
         main()
         self.assertEqual(self.received[0][1], Base("onto", FULL_HASH, "Base subject"))
+
+    def test_passes_the_comment_string_and_the_editor_to_the_ui(self) -> None:
+        self.todo_file.write_text("; a comment\npick 1111111 older\n")
+        self.use_git(FakeGit({"core.commentChar": ";"}, variables={"GIT_EDITOR": "nano"}))
+        self.run_returning(lambda state: state)
+        main()
+        state, _, settings = self.received[0]
+        self.assertEqual(len(state.lines), 1)
+        self.assertEqual(settings, Settings(";", "nano"))
 
     def test_connects_the_terminal_before_starting_the_ui(self) -> None:
         self.use_git(FakeGit())

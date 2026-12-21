@@ -1,12 +1,15 @@
 import curses
 import os
-from collections.abc import Callable, Mapping
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from pathlib import Path
 from time import monotonic
 from typing import assert_never
 
 from .model import (
     History,
+    Line,
     Prompt,
     State,
     choose_in_prompt,
@@ -26,6 +29,7 @@ from .model import (
     move_to_top,
     move_up,
     prompt_back,
+    replace_line,
     set_action,
     start_message,
     toggle_selection,
@@ -99,6 +103,9 @@ COMMANDS: dict[str, Callable[[State], State]] = {
 # The keys that mark fixups which keep their message, with the action each sets
 MESSAGE_KEYS = {"C": Action.FIXUP_KEEP_MESSAGE, "c": Action.FIXUP_EDIT_MESSAGE}
 
+# The keys that insert command lines written in git's editor, with the command each inserts
+INSERT_KEYS = {"x": Command.EXEC}
+
 # Keys and what they do, as the help screen lists them
 HELP: list[tuple[str, str]] = [
     (f"{UP_ARROW}/{DOWN_ARROW}, k/j", "Move the highlight"),
@@ -119,7 +126,8 @@ HELP: list[tuple[str, str]] = [
     ("Enter, double-click", "In a message prompt, keep the message of the highlighted commit"),
     ("Ctrl+Z / Esc", "In a message prompt, step back / cancel"),
     ("d", "Set drop, or delete a line that isn't a commit"),
-    ("b", "Insert a break after the highlighted line"),
+    ("b / x", "Insert a break / exec lines after the highlighted line"),
+    ("Enter on exec", "Edit the line in git's editor"),
     (f"Enter, {RIGHT_ARROW}", "Show the highlighted commit with git show"),
     ("Ctrl+Z / Ctrl+Y", "Undo / redo"),
     ("?", "Show this help"),
@@ -133,6 +141,16 @@ class Base:
     label: str
     commit: str
     subject: str
+
+
+@dataclass(frozen=True)
+class Settings:
+    """What the tool takes from git besides the todo list and the base"""
+
+    # The string that starts a comment line
+    comment: str
+    # The command that starts git's editor
+    editor: str
 
 
 @dataclass(frozen=True)
@@ -219,11 +237,49 @@ def drop_position(offset: int, row: int, rows: int) -> int:
     return offset + min(row, rows - 1)
 
 
-def highlighted_line(state: State) -> TodoLine | None:
-    """The todo line under the highlight of state, or None without a highlight"""
+def highlighted_line(state: State) -> Line | None:
+    """The line under the highlight of state, or None without a highlight"""
     if state.highlight is None:
         return None
-    return state.lines[state.index_of(state.highlight)].todo
+    return state.lines[state.index_of(state.highlight)]
+
+
+def item_file_text(command: Command, texts: Sequence[str], comment: str) -> str:
+    """The text of the file in which the user writes texts for command lines in git's editor"""
+    header = (
+        f"{comment} Each line that isn't empty becomes a {command} line of its own.\n"
+        f"{comment} Lines starting with {comment} are ignored and an empty file cancels.\n"
+    )
+    return header + "".join(f"{text}\n" for text in texts)
+
+
+def items_from_file(text: str, comment: str) -> list[str]:
+    """The texts that the user wrote in the text of an item file, in the order written"""
+    lines = (line.strip() for line in text.splitlines())
+    return [line for line in lines if line and not line.startswith(comment)]
+
+
+def write_commands(
+    terminal: Terminal, settings: Settings, command: Command, texts: Sequence[str]
+) -> list[CommandLine]:
+    """The command lines the user writes in git's editor, starting from texts; none if the user cancels"""
+    with tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", errors="surrogateescape", prefix=f"{command}-", suffix=".txt", delete=False
+    ) as file:
+        file.write(item_file_text(command, texts, settings.comment))
+    path = Path(file.name)
+    try:
+        # Like git, run the editor through the shell, as it may come with arguments
+        status = terminal.run_program(["sh", "-c", f'{settings.editor} "$@"', settings.editor, file.name])
+        if status != 0:
+            return []
+        text = path.read_text(encoding="utf-8", errors="surrogateescape")
+    except OSError:
+        # The editor removed the file
+        return []
+    finally:
+        path.unlink(missing_ok=True)
+    return [CommandLine(command, item) for item in items_from_file(text, settings.comment)]
 
 
 def pager_environment(environment: Mapping[str, str]) -> dict[str, str]:
@@ -402,7 +458,7 @@ def run_prompt(terminal: Terminal, prompt: Prompt, offset: int, base: Base | Non
             prompt = result
 
 
-def run(terminal: Terminal, state: State, base: Base | None) -> State | None:
+def run(terminal: Terminal, state: State, base: Base | None, settings: Settings) -> State | None:
     """The state after the user has edited state, or None if the user aborts"""
     history = History(state)
 
@@ -471,10 +527,18 @@ def run(terminal: Terminal, state: State, base: Base | None) -> State | None:
                 history.undo()
             case Key("ctrl+y"):
                 history.redo()
-            case Key("enter") | Key("right"):
-                todo = highlighted_line(state)
-                if isinstance(todo, CommitLine):
-                    terminal.run_program(["git", "show", todo.commit], pager_environment(os.environ))
+            case Key("enter") | Key("right") if (line := highlighted_line(state)) is not None:
+                match line.todo:
+                    case CommitLine(commit=commit):
+                        terminal.run_program(["git", "show", commit], pager_environment(os.environ))
+                    case CommandLine(command, text) if event == Key("enter"):
+                        if lines := write_commands(terminal, settings, command, [text]):
+                            history.apply(replace_line(state, line.id, lines))
+                    case _:
+                        pass
+            case Key(name) if name in INSERT_KEYS:
+                if lines := write_commands(terminal, settings, INSERT_KEYS[name], []):
+                    history.apply(insert_after(state, lines))
             case Key(name) if name in COMMANDS:
                 history.apply(COMMANDS[name](state))
             case Key(name) if name in MESSAGE_KEYS:

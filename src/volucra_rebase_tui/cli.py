@@ -5,7 +5,7 @@ from pathlib import Path
 from .model import State
 from .rebase_todo import format_todo, parse_todo
 from .terminal import Terminal, attach_tty, show_events
-from .ui import Base, run
+from .ui import Base, Settings, run
 
 
 def call_git(*args: str) -> str | None:
@@ -43,6 +43,12 @@ def get_comment_string() -> str:
 def get_abbreviation() -> bool:
     """Get config value rebase.abbreviateCommands"""
     return call_git_config("--type=bool", "--get", "rebase.abbreviateCommands") == "true"
+
+
+def get_editor() -> str:
+    """Get the command for git's editor"""
+    # git var falls back to vi itself, except on a dumb terminal
+    return call_git("var", "GIT_EDITOR") or "vi"
 
 
 def git_log(commit: str) -> tuple[str, str] | None:
@@ -108,11 +114,13 @@ def main() -> int:
         parser.error(f"{todo_file} is not a file")
 
     text = todo_file.read_text(encoding="utf-8", errors="surrogateescape")
-    todo = parse_todo(text, get_comment_string())
+    comment = get_comment_string()
+    todo = parse_todo(text, comment)
     abbreviate = get_abbreviation()
     base = get_base(todo_file)
+    settings = Settings(comment, get_editor())
     with Terminal() as terminal:
-        result = run(terminal, State.from_todo(todo), base)
+        result = run(terminal, State.from_todo(todo), base, settings)
     if result is None:
         return 1
     todo_file.write_text(
