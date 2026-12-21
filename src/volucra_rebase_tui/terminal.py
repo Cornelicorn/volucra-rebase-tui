@@ -2,18 +2,24 @@ import curses
 import os
 import signal
 import subprocess
-from collections.abc import Mapping, Sequence
+import sys
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from types import FrameType, TracebackType
-from typing import Self
+from typing import NoReturn, Self
 
 # How long curses waits after Esc for the rest of an escape sequence, in milliseconds
 ESCAPE_DELAY = 25
 # Escape sequence to allow mouse tracking when a key is held down
 XTERM_MOUSE_WITH_KEY_ENABLE = "\033[?1002h"
 XTERM_MOUSE_WITH_KEY_DISABLE = "\033[?1002l"
+# Signals that end the tool once it has restored the terminal. Without a handler, they end it at once.
+EXIT_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+
+# What signal.signal takes and returns
+type SignalHandler = Callable[[int, FrameType | None], object] | int | signal.Handlers | None
 
 # bitmasks for mouse events in curses
 PRESS_BIT = curses.BUTTON1_PRESSED
@@ -189,6 +195,14 @@ def _ignore_signal(_signal: int, _frame: FrameType | None) -> None:
     """Handle a signal by doing nothing"""
 
 
+def _exit_on_signal(signum: int, _frame: FrameType | None) -> NoReturn:
+    """Exit with status 128 + signum, as shells report a process that signum ended"""
+    # A second signal, like SIGHUP from both the kernel and the shell, mustn't cut the restore short
+    for exit_signal in EXIT_SIGNALS:
+        signal.signal(exit_signal, signal.SIG_IGN)
+    sys.exit(128 + signum)
+
+
 class Terminal:
     """The terminal in curses mode, for use in a with statement"""
 
@@ -196,11 +210,15 @@ class Terminal:
         """Prepare a terminal that isn't in curses mode yet"""
         self._screen: curses.window | None = None
         self._mouse = False
+        self._signal_handlers: dict[signal.Signals, SignalHandler] = {}
 
     def __enter__(self) -> Self:
         """Switch the terminal to curses mode, with the mouse where curses supports it"""
         self._screen = curses.initscr()
         try:
+            # These signals would otherwise end the tool without restoring the terminal
+            for exit_signal in EXIT_SIGNALS:
+                self._signal_handlers[exit_signal] = signal.signal(exit_signal, _exit_on_signal)
             curses.raw()
             curses.noecho()
             self._screen.keypad(True)
@@ -216,6 +234,7 @@ class Terminal:
                 self._mouse = True
         except:
             curses.endwin()
+            self._restore_signal_handlers()
             raise
         return self
 
@@ -225,13 +244,19 @@ class Terminal:
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        """Restore the terminal, also after an exception"""
+        """Restore the terminal, also after an exception or one of EXIT_SIGNALS"""
         if self._mouse:
             print(XTERM_MOUSE_WITH_KEY_DISABLE, end="", flush=True)
             curses.mousemask(0)
         self.screen.keypad(False)
         curses.echo()
         curses.endwin()
+        self._restore_signal_handlers()
+
+    def _restore_signal_handlers(self) -> None:
+        """Give EXIT_SIGNALS back the handlers they had before the terminal switched to curses mode"""
+        for exit_signal, handler in self._signal_handlers.items():
+            signal.signal(exit_signal, handler)
 
     @property
     def screen(self) -> curses.window:

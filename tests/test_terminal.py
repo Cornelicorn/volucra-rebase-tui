@@ -6,10 +6,12 @@ import subprocess
 import unittest
 from contextlib import redirect_stdout
 from functools import partial
-from typing import cast
+from types import FrameType
+from typing import NoReturn, cast
 from unittest.mock import Mock, patch
 
 from volucra_rebase_tui.terminal import (
+    EXIT_SIGNALS,
     MIDDLE_PRESS_BIT,
     MIDDLE_RELEASE_BIT,
     MOVE_BIT,
@@ -340,6 +342,9 @@ class RecordingScreen(FakeScreen):
     def clearok(self, flag: bool) -> None:
         self.calls.append(f"clearok {flag}")
 
+    def keypad(self, flag: bool) -> None:
+        self.calls.append(f"keypad {flag}")
+
     def refresh(self) -> None:
         self.calls.append("refresh")
 
@@ -413,6 +418,78 @@ class RunProgramTest(unittest.TestCase):
             self.run_program(RuntimeError("the program failed"))
         self.assertEqual(self.calls, [name for name in self.PAUSED if name != "run"])
         self.assertEqual(signal.getsignal(signal.SIGINT), handler)
+
+
+class UnexpectedSignalError(Exception):
+    """A signal reached the handler from before curses mode."""
+
+
+def guard(signum: int, _frame: FrameType | None) -> NoReturn:
+    """Stands in for the handler from before curses mode, so that a signal can't end the tests."""
+    raise UnexpectedSignalError(signum)
+
+
+class ExitSignalTest(unittest.TestCase):
+    # The calls that restore the terminal
+    RESTORED = ("keypad False", "echo", "endwin")
+
+    def setUp(self) -> None:
+        self.calls: list[str] = []
+        for name in ("raw", "noecho", "set_escdelay", "curs_set", "echo", "endwin"):
+            self.enterContext(patch.object(curses, name, side_effect=partial(self.record, name)))
+        self.enterContext(patch.object(curses, "initscr", return_value=RecordingScreen(self.calls)))
+        self.enterContext(patch("volucra_rebase_tui.terminal.mouse_supported", return_value=False))
+        for exit_signal in EXIT_SIGNALS:
+            self.addCleanup(signal.signal, exit_signal, signal.signal(exit_signal, guard))
+
+    def record(self, name: str, *_args: object) -> None:
+        """Stands in for a curses function and adds name to calls."""
+        self.calls.append(name)
+
+    def assert_handlers_restored(self) -> None:
+        """Assert that each of EXIT_SIGNALS has its handler from before curses mode again."""
+        for exit_signal in EXIT_SIGNALS:
+            self.assertIs(signal.getsignal(exit_signal), guard, exit_signal.name)
+
+    def test_signal_restores_the_terminal_and_exits_with_the_shell_status(self) -> None:
+        for exit_signal in EXIT_SIGNALS:
+            with self.subTest(signal=exit_signal.name):
+                self.calls.clear()
+                with self.assertRaises(SystemExit) as raised, Terminal():
+                    signal.raise_signal(exit_signal)
+                self.assertEqual(raised.exception.code, 128 + exit_signal)
+                self.assertEqual(self.calls[-3:], [*self.RESTORED])
+                self.assert_handlers_restored()
+
+    def test_second_signal_does_not_cut_the_restore_short(self) -> None:
+        def hang_up() -> None:
+            signal.raise_signal(signal.SIGHUP)
+            self.calls.append("echo")
+
+        with (
+            patch.object(curses, "echo", side_effect=hang_up),
+            self.assertRaises(SystemExit) as raised,
+            Terminal(),
+        ):
+            signal.raise_signal(signal.SIGTERM)
+        self.assertEqual(raised.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual(self.calls[-3:], [*self.RESTORED])
+        self.assert_handlers_restored()
+
+    def test_handlers_come_back_after_a_normal_exit(self) -> None:
+        with Terminal():
+            self.assertIsNot(signal.getsignal(signal.SIGTERM), guard)
+        self.assertEqual(self.calls[-3:], [*self.RESTORED])
+        self.assert_handlers_restored()
+
+    def test_handlers_come_back_when_curses_mode_fails(self) -> None:
+        with (
+            patch.object(curses, "raw", side_effect=curses.error("raw() returned ERR")),
+            self.assertRaises(curses.error),
+        ):
+            Terminal().__enter__()
+        self.assertEqual(self.calls[-1], "endwin")
+        self.assert_handlers_restored()
 
 
 if __name__ == "__main__":
