@@ -1,6 +1,6 @@
 import curses
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import assert_never
 
 from .model import (
@@ -8,7 +8,9 @@ from .model import (
     State,
     clear_selection,
     delete_or_drop,
+    drag_to,
     extend_selection,
+    highlight,
     highlight_first,
     highlight_last,
     insert_after,
@@ -31,7 +33,7 @@ from .rebase_todo import (
     UnknownLine,
     format_todo,
 )
-from .terminal import Key, Terminal
+from .terminal import Key, Mouse, MouseKind, Terminal, Tick
 
 LONGEST_ACTION = max(len(name) for name in [*Action, *Command])
 GUTTER_WIDTH = 2
@@ -48,6 +50,9 @@ SELECTION_MARK = "\N{LEFT HALF BLOCK}"
 SEPARATOR = "\N{MIDDLE DOT}"
 UP_ARROW = "\N{UPWARDS ARROW}"
 DOWN_ARROW = "\N{DOWNWARDS ARROW}"
+
+# Milliseconds between two steps of auto-scroll during a drag
+SCROLL_INTERVAL = 50
 
 # Color codes
 SELECTED = 1
@@ -85,11 +90,15 @@ HELP: list[tuple[str, str]] = [
     (f"{UP_ARROW}/{DOWN_ARROW}, k/j", "Move the highlight"),
     ("PgUp/PgDn", "Move the highlight by a page"),
     ("Home/End", "Move the highlight to the first / last line"),
+    ("Click", "Highlight a line"),
+    ("Click in the gutter", "Toggle the line in the selection"),
+    ("Wheel", "Move the highlight"),
     (f"Shift+{UP_ARROW}/{DOWN_ARROW}", "Extend the selection"),
     ("Space", "Toggle the highlighted line in the selection"),
-    ("Esc", "Clear the selection"),
+    ("Esc", "Clear the selection; during a drag, cancel the drag"),
     (f"[ / ], Alt+{UP_ARROW}/{DOWN_ARROW}", "Move the selection, or the highlighted line, up / down"),
     ("{ / }, Alt+Home/End", "Move the selection, or the highlighted line, to the top / bottom"),
+    ("Drag", "Move the dragged line, or the selection if it is selected"),
     ("p r e s f", "Set pick, reword, edit, squash, fixup"),
     ("d", "Set drop, or delete a line that isn't a commit"),
     ("b", "Insert a break after the highlighted line"),
@@ -105,6 +114,15 @@ class Base:
     label: str
     commit: str
     subject: str
+
+
+@dataclass(frozen=True)
+class Drag:
+    """A line held down by the left button"""
+
+    line_id: int
+    row: int
+    preview: State | None = None
 
 
 def selected_attributes() -> int:
@@ -137,6 +155,29 @@ def scroll_offset(offset: int, index: int, rows: int, total: int) -> int:
     if index >= offset + rows:
         return index - rows + 1
     return max(0, min(offset, total - rows))
+
+
+def autoscroll_offset(offset: int, row: int, rows: int, total: int) -> int:
+    """The offset after one auto-scroll step with the pointer at row, out of total lines"""
+    if row <= 0:
+        offset -= 1
+    elif row >= rows - 1:
+        offset += 1
+    return max(0, min(offset, total - rows))
+
+
+def drop_position(offset: int, row: int, rows: int) -> int:
+    """Where a dragged line lands with the pointer at row"""
+    # Below the list rows, the line stays on the last one
+    return offset + min(row, rows - 1)
+
+
+def line_at(state: State, offset: int, rows: int, row: int) -> int | None:
+    """The id of the line shown at row, or None for the base line, empty rows and the status line"""
+    index = offset + row
+    if row >= rows or index >= len(state.lines):
+        return None
+    return state.lines[index].id
 
 
 def draw_status_line(screen: curses.window, state: State, status_message: str) -> None:
@@ -251,20 +292,49 @@ def run(terminal: Terminal, state: State, base: Base | None) -> State | None:
 
     offset = 0
     message = ""
+    drag: Drag | None = None
     while True:
         state = history.current
         rows = terminal.screen.getmaxyx()[0] - 1
-        index = 0 if state.highlight is None else state.index_of(state.highlight)
-        # calculate which section of lines to show given the current highlight
         number_of_lines = len(state.lines) if base is None else len(state.lines) + 1
-        offset = scroll_offset(offset, index, rows, number_of_lines)
-        if base is not None and index == len(state.lines) - 1:
-            # On the oldest line, allow scroll so the base line becomes visible
-            offset = scroll_offset(offset, index + 1, rows, number_of_lines)
-        draw(terminal.screen, state, offset, message, base)
-        event = terminal.read_event()
+        shown = state
+        timeout = None
+        if drag is not None and drag.preview is not None:
+            # The view stays still while dragging, unless the pointer is on an edge
+            shown = drag.preview
+            scrolled = autoscroll_offset(offset, drag.row, rows, number_of_lines)
+            if scrolled != offset and not too_small(terminal.screen):
+                timeout = SCROLL_INTERVAL
+        else:
+            index = 0 if state.highlight is None else state.index_of(state.highlight)
+            # calculate which section of lines to show given the current highlight
+            offset = scroll_offset(offset, index, rows, number_of_lines)
+            if base is not None and index == len(state.lines) - 1:
+                # On the oldest line, allow scroll so the base line becomes visible
+                offset = scroll_offset(offset, index + 1, rows, number_of_lines)
+        draw(terminal.screen, shown, offset, message, base)
+        event = terminal.read_event(timeout)
         message = ""
         match event:
+            case Mouse(MouseKind.MOVE, row, _) if drag is not None and not too_small(terminal.screen):
+                # The drag starts once the pointer leaves the row of the press
+                if drag.preview is not None or row != drag.row:
+                    position = drop_position(offset, row, rows)
+                    drag = Drag(drag.line_id, row, drag_to(state, drag.line_id, position))
+            case Tick() if drag is not None and drag.preview is not None:
+                # The list moves under the pointer, and the line with it
+                offset = autoscroll_offset(offset, drag.row, rows, number_of_lines)
+                position = drop_position(offset, drag.row, rows)
+                drag = replace(drag, preview=drag_to(state, drag.line_id, position))
+            # A press during a drag means the release got lost
+            case Mouse(MouseKind.RELEASE | MouseKind.PRESS, _, _) if drag is not None:
+                if drag.preview is not None:
+                    history.apply(drag.preview)
+                drag = None
+            case Key("esc") if drag is not None:
+                drag = None
+            case _ if drag is not None:
+                pass  # Other input waits until the drag ends
             case Key("q"):
                 message = validate(state)
                 if message is None:
@@ -284,5 +354,20 @@ def run(terminal: Terminal, state: State, base: Base | None) -> State | None:
                 history.redo()
             case Key(name) if name in COMMANDS:
                 history.apply(COMMANDS[name](state))
+            case Mouse(MouseKind.WHEEL_UP | MouseKind.WHEEL_DOWN, _, _):
+                delta = -1 if event.kind is MouseKind.WHEEL_UP else 1
+                history.apply(move_highlight(state, delta))
+            case Mouse(MouseKind.PRESS, row, column):
+                # Prevent mouse actions when results are invisible
+                if too_small(terminal.screen):
+                    continue
+
+                line_id = line_at(state, offset, rows, row)
+                if line_id is not None:
+                    if column < GUTTER_WIDTH:
+                        history.apply(toggle_selection(state, line_id))
+                    else:
+                        history.apply(highlight(state, line_id))
+                        drag = Drag(line_id, row)
             case _:
                 pass

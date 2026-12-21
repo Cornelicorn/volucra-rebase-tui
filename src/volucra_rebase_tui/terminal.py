@@ -79,7 +79,12 @@ class Unknown:
     text: str
 
 
-type Event = Key | Mouse | Resize | Unknown
+@dataclass(frozen=True)
+class Tick:
+    """No input arrived within the timeout"""
+
+
+type Event = Key | Mouse | Resize | Unknown | Tick
 
 # Key names for the characters that aren't printable but have a binding
 _CHAR_KEYS: dict[str, str] = {
@@ -228,9 +233,18 @@ class Terminal:
             raise RuntimeError("No screen initialized")
         return self._screen
 
-    def read_event(self) -> Event:
-        """Wait for the next event"""
-        value = self.screen.get_wch()
+    def read_event(self, timeout: int | None = None) -> Event:
+        """Wait for the next event, or for timeout milliseconds if given"""
+        if timeout is not None:
+            self.screen.timeout(timeout)
+        try:
+            value = self.screen.get_wch()
+        except curses.error:
+            if timeout is None:
+                raise
+            return Tick()
+        finally:
+            self.screen.timeout(-1)
         if value == "\x1b":
             return self._read_after_escape()
 

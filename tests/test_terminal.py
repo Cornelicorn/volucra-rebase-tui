@@ -19,6 +19,7 @@ from volucra_rebase_tui.terminal import (
     MouseKind,
     Resize,
     Terminal,
+    Tick,
     Unknown,
     attach_tty,
     key_from_char,
@@ -44,19 +45,28 @@ TMUX_SEQUENCES = {
 
 
 class FakeScreen:
-    """Stands in for the curses window and hands out queued input."""
+    """Stands in for the curses window and hands out queued input.
+
+    Like curses, a negative delay waits for input, and a delay of 0 or more raises curses.error when no
+    input is queued. It keeps the delay of each read.
+    """
 
     def __init__(self, inputs: list[str | int]) -> None:
         self.inputs = inputs
-        self.no_wait = False
+        self.delay = -1
+        self.read_delays: list[int] = []
 
     def nodelay(self, flag: bool) -> None:
-        self.no_wait = flag
+        self.delay = 0 if flag else -1
+
+    def timeout(self, delay: int) -> None:
+        self.delay = delay
 
     def get_wch(self) -> str | int:
+        self.read_delays.append(self.delay)
         if self.inputs:
             return self.inputs.pop(0)
-        if self.no_wait:
+        if self.delay >= 0:
             raise curses.error("no input")
         raise AssertionError("the read would wait for the next key press")
 
@@ -245,7 +255,34 @@ class EscapeTest(unittest.TestCase):
             with self.subTest(inputs=inputs):
                 terminal, screen = terminal_with(inputs)
                 terminal.read_event()
-                self.assertFalse(screen.no_wait)
+                self.assertEqual(screen.delay, -1)
+
+
+class TimeoutTest(unittest.TestCase):
+    def test_tick_when_nothing_arrives(self) -> None:
+        terminal, screen = terminal_with()
+        self.assertEqual(terminal.read_event(50), Tick())
+        self.assertEqual(screen.read_delays, [50])
+
+    def test_input_before_the_timeout(self) -> None:
+        terminal, _ = terminal_with("p")
+        self.assertEqual(terminal.read_event(50), Key("p"))
+
+    def test_reads_wait_again_afterwards(self) -> None:
+        for inputs in [(), ("p",), ("\x1b[1;3A",)]:
+            with self.subTest(inputs=inputs):
+                terminal, screen = terminal_with(*inputs)
+                terminal.read_event(50)
+                self.assertEqual(screen.delay, -1)
+
+    def test_sequence_after_a_timed_read(self) -> None:
+        terminal, _ = terminal_with("\x1b[1;3A")
+        self.assertEqual(terminal.read_event(50), Key("alt+up"))
+
+    def test_without_timeout_the_read_waits(self) -> None:
+        terminal, screen = terminal_with("p")
+        terminal.read_event()
+        self.assertEqual(screen.read_delays, [-1])
 
 
 class AttachTtyTest(unittest.TestCase):

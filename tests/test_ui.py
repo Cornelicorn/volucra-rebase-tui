@@ -18,19 +18,41 @@ from volucra_rebase_tui.rebase_todo import (
     UnknownLine,
     parse_todo,
 )
-from volucra_rebase_tui.terminal import Event, Key, Resize, Terminal, Unknown
+from volucra_rebase_tui.terminal import Event, Key, Mouse, MouseKind, Resize, Terminal, Tick, Unknown
 from volucra_rebase_tui.ui import (
+    GUTTER_WIDTH,
     HELP,
     MIN_HEIGHT,
     MIN_WIDTH,
+    SCROLL_INTERVAL,
     TOO_SMALL,
     Base,
+    autoscroll_offset,
+    drop_position,
+    line_at,
     row_text,
     run,
     scroll_offset,
 )
 
 BASE = Base("onto", "9876543210fedcba", "Base subject")
+WHEEL_UP = Mouse(MouseKind.WHEEL_UP, 0, 10)
+WHEEL_DOWN = Mouse(MouseKind.WHEEL_DOWN, 0, 10)
+
+
+def press(row: int, column: int = 10) -> Mouse:
+    """A press of the left button at row and column."""
+    return Mouse(MouseKind.PRESS, row, column)
+
+
+def move(row: int, column: int = 10) -> Mouse:
+    """A move to row and column with a button held."""
+    return Mouse(MouseKind.MOVE, row, column)
+
+
+def release(row: int, column: int = 10) -> Mouse:
+    """A release of the left button at row and column."""
+    return Mouse(MouseKind.RELEASE, row, column)
 
 
 def make_state(texts: Sequence[str], at: int = 0, selection: Iterable[int] = ()) -> State:
@@ -132,15 +154,20 @@ class Size:
 
 
 class FakeTerminal:
-    """Stands in for the terminal: hands out queued events and keeps what the screen showed before each."""
+    """Stands in for the terminal: hands out queued events and keeps what the screen showed before each.
+
+    It also keeps the timeout of each read. Queue the event for an expired timeout like any other.
+    """
 
     def __init__(self, events: Sequence[Event | Size], height: int, width: int) -> None:
         self.screen = FakeScreen(height, width)
         self.events = list(events)
         self.seen: list[Shown] = []
+        self.timeouts: list[int | None] = []
 
-    def read_event(self) -> Event:
+    def read_event(self, timeout: int | None = None) -> Event:
         self.seen.append(self.screen.shown())
+        self.timeouts.append(timeout)
         if not self.events:
             raise AssertionError("the tool waits for more input after the last queued event")
         event = self.events.pop(0)
@@ -227,6 +254,56 @@ class ScrollOffsetTest(unittest.TestCase):
                         result = scroll_offset(offset, index, rows, total)
                         self.assertGreaterEqual(result, 0)
                         self.assertTrue(result <= index < result + rows, (offset, index, rows, total))
+
+
+class LineAtTest(unittest.TestCase):
+    def test_rows_of_the_list_give_their_line(self) -> None:
+        state = commits(20)
+        self.assertEqual(line_at(state, 0, 6, 0), 0)
+        self.assertEqual(line_at(state, 5, 6, 0), 5)
+        self.assertEqual(line_at(state, 5, 6, 5), 10)
+
+    def test_base_line_empty_rows_and_status_line_give_none(self) -> None:
+        for row in (3, 4, 10):
+            with self.subTest(row=row):
+                self.assertIsNone(line_at(commits(3), 0, 10, row))
+
+    def test_status_line_of_a_long_list_gives_none(self) -> None:
+        self.assertIsNone(line_at(commits(20), 0, 6, 6))
+
+
+class AutoscrollOffsetTest(unittest.TestCase):
+    def test_top_row_scrolls_up(self) -> None:
+        self.assertEqual(autoscroll_offset(5, 0, 6, 20), 4)
+
+    def test_last_row_and_below_scroll_down(self) -> None:
+        for row in (5, 6, 9):
+            with self.subTest(row=row):
+                self.assertEqual(autoscroll_offset(5, row, 6, 20), 6)
+
+    def test_other_rows_keep_the_offset(self) -> None:
+        for row in (1, 4):
+            with self.subTest(row=row):
+                self.assertEqual(autoscroll_offset(5, row, 6, 20), 5)
+
+    def test_stops_at_both_ends(self) -> None:
+        self.assertEqual(autoscroll_offset(0, 0, 6, 20), 0)
+        self.assertEqual(autoscroll_offset(14, 5, 6, 20), 14)
+
+    def test_short_list_never_scrolls(self) -> None:
+        for row in (0, 5):
+            with self.subTest(row=row):
+                self.assertEqual(autoscroll_offset(0, row, 6, 4), 0)
+
+
+class DropPositionTest(unittest.TestCase):
+    def test_line_lands_at_the_row_of_the_pointer(self) -> None:
+        self.assertEqual(drop_position(5, 3, 6), 8)
+
+    def test_below_the_list_rows_the_line_lands_on_the_last_one(self) -> None:
+        for row in (6, 20):
+            with self.subTest(row=row):
+                self.assertEqual(drop_position(5, row, 6), 10)
 
 
 # The key bindings from the plan that milestone 4 covers, with what each one does
@@ -451,6 +528,231 @@ class DrawTest(UiTestCase):
         self.assertIn("?", shown.rows[-1])
 
 
+class ClickTest(UiTestCase):
+    def test_click_highlights_the_line_under_the_pointer(self) -> None:
+        result, terminal = run_with(commits(30, at=20), press(2), release(2), Key("q"), height=8)
+        self.assertIn("subject 16", terminal.seen[0].rows[2])
+        self.assertEqual(index_of_highlight(result), 16)
+
+    def test_click_in_the_gutter_toggles_the_selection_without_moving_the_highlight(self) -> None:
+        clicks = [press(3, 0), release(3, 0), press(4, 1), release(4, 1), press(3, 0), release(3, 0)]
+        result, _ = run_with(commits(6, at=1), *clicks, Key("q"))
+        assert result is not None
+        self.assertEqual(result.selection, {4})
+        self.assertEqual(index_of_highlight(result), 1)
+
+    def test_text_starts_right_after_the_gutter(self) -> None:
+        result, _ = run_with(commits(6, at=1), press(3, GUTTER_WIDTH), release(3, GUTTER_WIDTH), Key("q"))
+        assert result is not None
+        self.assertEqual(index_of_highlight(result), 3)
+        self.assertEqual(result.selection, set())
+
+    def test_clicks_below_the_lines_change_nothing(self) -> None:
+        start = commits(3, at=1)
+        for row in (3, 5, 11):
+            with self.subTest(row=row):
+                result, _ = run_with(start, press(row), release(row), Key("q"), base=BASE)
+                self.assertEqual(result, start)
+
+    def test_click_on_the_status_line_of_a_long_list_changes_nothing(self) -> None:
+        start = commits(30, at=1)
+        result, _ = run_with(start, press(7), release(7), Key("q"), height=8)
+        self.assertEqual(result, start)
+
+    def test_clicks_do_nothing_in_a_small_window(self) -> None:
+        start = commits(6, at=1)
+        for column in (0, 10):
+            with self.subTest(column=column):
+                events = [press(3, column), release(3, column), Key("q")]
+                result, _ = run_with(start, *events, width=MIN_WIDTH - 1)
+                self.assertEqual(result, start)
+
+    def test_middle_and_right_buttons_do_nothing(self) -> None:
+        start = commits(6, at=1)
+        for kind in (MouseKind.MIDDLE_PRESS, MouseKind.RIGHT_PRESS):
+            with self.subTest(kind=kind):
+                result, _ = run_with(start, Mouse(kind, 3, 10), Key("q"))
+                self.assertEqual(result, start)
+
+    def test_a_click_is_no_undo_step(self) -> None:
+        start = commits(6)
+        result, _ = run_with(start, Key("]"), press(4), release(4), Key("ctrl+z"), Key("q"))
+        self.assertEqual(result, start)
+
+
+class WheelTest(UiTestCase):
+    def test_wheel_moves_the_highlight_one_line(self) -> None:
+        start = commits(6, at=2)
+        result, _ = run_with(start, WHEEL_DOWN, Key("q"))
+        self.assertEqual(index_of_highlight(result), 3)
+        result, _ = run_with(start, WHEEL_UP, WHEEL_UP, Key("q"))
+        self.assertEqual(index_of_highlight(result), 0)
+
+    def test_view_follows_the_wheel(self) -> None:
+        events = [WHEEL_DOWN] * 12 + [WHEEL_UP] * 8
+        result, terminal = run_with(commits(30), *events, Key("q"), base=BASE, height=8)
+        self.assertEqual(index_of_highlight(result), 4)
+        for shown in terminal.seen:
+            self.assertTrue(shown.has_highlight_bar(), "\n".join(shown.rows))
+
+    def test_wheel_works_in_a_small_window(self) -> None:
+        result, _ = run_with(commits(6, at=2), WHEEL_DOWN, Key("q"), height=MIN_HEIGHT - 1)
+        self.assertEqual(index_of_highlight(result), 3)
+
+    def test_wheel_on_an_empty_list(self) -> None:
+        result, _ = run_with(make_state([]), WHEEL_DOWN, WHEEL_UP, Key("a"), Key("y"))
+        self.assertIsNone(result)
+
+    def test_wheel_is_no_undo_step(self) -> None:
+        start = commits(6)
+        result, _ = run_with(start, Key("]"), WHEEL_DOWN, Key("ctrl+z"), Key("q"))
+        self.assertEqual(result, start)
+
+
+class DragAndDropTest(UiTestCase):
+    def test_dragged_line_follows_the_pointer(self) -> None:
+        result, _ = run_with(commits(6), press(0), move(1), move(3), release(3), Key("q"))
+        assert result is not None
+        self.assertEqual(result.line_ids, (1, 2, 3, 0, 4, 5))
+        self.assertEqual(result.highlight, 0)
+
+    def test_preview_shows_the_line_at_the_pointer_before_the_release(self) -> None:
+        _, terminal = run_with(commits(6), press(0), move(3), release(3), Key("q"))
+        shown = terminal.seen[2]
+        self.assertEqual(shown.row_of("subject 00"), 3)
+        self.assertTrue(shown.attributes_of("subject 00") & curses.A_REVERSE)
+
+    def test_moves_within_the_row_of_the_press_change_nothing(self) -> None:
+        start = commits(6, selection={1, 3})
+        result, _ = run_with(start, press(3), move(3, 30), release(3, 30), Key("q"))
+        assert result is not None
+        self.assertEqual(result.line_ids, start.line_ids)
+
+    def test_selected_line_takes_the_selection_along(self) -> None:
+        result, _ = run_with(commits(6, selection={1, 3}), press(3), move(1), release(1), Key("q"))
+        assert result is not None
+        self.assertEqual(result.line_ids, (1, 3, 0, 2, 4, 5))
+        self.assertEqual(result.selection, {1, 3})
+
+    def test_unselected_line_moves_alone_and_the_selection_stays(self) -> None:
+        result, _ = run_with(commits(6, selection={1, 3}), press(4), move(0), release(0), Key("q"))
+        assert result is not None
+        self.assertEqual(result.line_ids, (4, 0, 1, 2, 3, 5))
+        self.assertEqual(result.selection, {1, 3})
+        self.assertEqual(result.highlight, 4)
+
+    def test_esc_cancels_the_drag_and_keeps_the_selection(self) -> None:
+        start = commits(6, selection={1, 3})
+        result, terminal = run_with(start, press(0), move(4), Key("esc"), release(4), Key("q"))
+        assert result is not None
+        self.assertEqual(result.line_ids, start.line_ids)
+        self.assertEqual(result.selection, {1, 3})
+        self.assertEqual(terminal.seen[3].row_of("subject 00"), 0)
+
+    def test_drop_is_one_undo_step(self) -> None:
+        start = commits(6)
+        drag = [press(0), move(1), move(2), move(3), release(3)]
+        result, _ = run_with(start, *drag, Key("ctrl+z"), Key("q"))
+        self.assertEqual(result, start)
+        result, _ = run_with(start, *drag, Key("ctrl+z"), Key("ctrl+y"), Key("q"))
+        assert result is not None
+        self.assertEqual(result.line_ids, (1, 2, 3, 0, 4, 5))
+
+    def test_drop_on_its_own_place_is_no_undo_step(self) -> None:
+        start = commits(6)
+        drag = [press(1), move(3), move(1), release(1)]
+        result, _ = run_with(start, Key("]"), *drag, Key("ctrl+z"), Key("q"))
+        self.assertEqual(result, start)
+
+    def test_press_in_the_gutter_starts_no_drag(self) -> None:
+        start = commits(6)
+        result, _ = run_with(start, press(0, 0), move(3, 0), release(3, 0), Key("q"))
+        assert result is not None
+        self.assertEqual(result.line_ids, start.line_ids)
+        self.assertEqual(result.selection, {0})
+
+    def test_other_input_waits_until_the_drag_ends(self) -> None:
+        start = commits(6)
+        waiting = [Key("d"), Key("q"), WHEEL_DOWN, Mouse(MouseKind.RIGHT_PRESS, 4, 10)]
+        result, _ = run_with(start, press(0), move(2), *waiting, release(2), Key("q"))
+        self.assertEqual(result, model.drag_to(start, 0, 2))
+
+    def test_press_during_a_drag_drops_it(self) -> None:
+        start = commits(6)
+        result, _ = run_with(start, press(0), move(2), press(5), Key("q"))
+        self.assertEqual(result, model.drag_to(start, 0, 2))
+
+    def test_pointer_below_the_list_rows_keeps_the_line_on_the_last_one(self) -> None:
+        start = commits(10)
+        result, _ = run_with(start, press(0), move(5), release(5), Key("q"), height=6)
+        self.assertEqual(result, model.drag_to(start, 0, 4))
+
+    def test_middle_button_drags_nothing(self) -> None:
+        start = commits(6)
+        drag = [Mouse(MouseKind.MIDDLE_PRESS, 0, 10), move(3), Mouse(MouseKind.MIDDLE_RELEASE, 3, 10)]
+        result, _ = run_with(start, *drag, Key("q"))
+        self.assertEqual(result, start)
+
+    def test_view_stays_still_when_the_preview_puts_the_line_last(self) -> None:
+        # Seven lines fill the list rows, so the base line would show only if the view moved down
+        _, terminal = run_with(commits(7), press(0), move(6), release(6), Key("q"), base=BASE, height=8)
+        shown = terminal.seen[2]
+        self.assertEqual(shown.row_of("subject 00"), 6)
+        self.assertNotIn("Base subject", "".join(shown.rows))
+
+    def test_moves_in_a_small_window_are_ignored(self) -> None:
+        start = commits(10)
+        events = [press(0), move(3), Size(MIN_HEIGHT - 1, 100), move(1), Size(12, 100), release(1)]
+        result, terminal = run_with(start, *events, Key("q"))
+        self.assertEqual(result, model.drag_to(start, 0, 3))
+        self.assertIsNone(terminal.timeouts[3])
+
+
+class AutoScrollTest(UiTestCase):
+    def test_resting_on_the_last_row_scrolls_down_and_the_line_moves_along(self) -> None:
+        start = commits(20)
+        events = [press(2), move(4), Tick(), Tick(), Tick(), release(4)]
+        result, terminal = run_with(start, *events, Key("q"), height=6)
+        self.assertEqual(terminal.timeouts[2:6], [SCROLL_INTERVAL] * 4)
+        shown = terminal.seen[5]
+        self.assertIn("subject 04", shown.rows[0])
+        self.assertEqual(shown.row_of("subject 02"), 4)
+        self.assertEqual(result, model.drag_to(start, 2, 7))
+
+    def test_resting_on_the_top_row_scrolls_up(self) -> None:
+        start = commits(20, at=15)
+        events = [press(4), move(0), Tick(), Tick(), release(0)]
+        result, terminal = run_with(start, *events, Key("q"), height=6)
+        self.assertEqual(terminal.timeouts[2:5], [SCROLL_INTERVAL] * 3)
+        self.assertEqual(result, model.drag_to(start, 15, 9))
+
+    def test_scrolling_stops_once_the_base_line_shows(self) -> None:
+        start = commits(8)
+        events = [press(0), move(5), Tick(), Tick(), Tick(), Tick(), release(5)]
+        result, terminal = run_with(start, *events, Key("q"), base=BASE, height=6)
+        self.assertEqual(terminal.timeouts[2:7], [SCROLL_INTERVAL] * 4 + [None])
+        self.assertIn("Base subject", terminal.seen[6].rows[4])
+        self.assertEqual(result, model.drag_to(start, 0, 7))
+
+    def test_scrolling_stops_at_the_first_line(self) -> None:
+        start = commits(20, at=15)
+        events = [press(4), move(0), *[Tick()] * 11, release(0)]
+        result, terminal = run_with(start, *events, Key("q"), height=6)
+        self.assertEqual(terminal.timeouts[2:14], [SCROLL_INTERVAL] * 11 + [None])
+        self.assertEqual(result, model.drag_to(start, 15, 0))
+
+    def test_no_timeout_without_a_drag_on_an_edge(self) -> None:
+        events = [press(4), release(4), press(2), move(3), release(3), WHEEL_DOWN]
+        _, terminal = run_with(commits(20), *events, Key("q"), height=6)
+        self.assertEqual(set(terminal.timeouts), {None})
+
+    def test_esc_while_scrolling_leaves_the_list_as_it_was(self) -> None:
+        start = commits(20)
+        result, _ = run_with(start, press(2), move(4), Tick(), Tick(), Key("esc"), Key("q"), height=6)
+        assert result is not None
+        self.assertEqual(result.line_ids, start.line_ids)
+
+
 class MinimumSizeTest(UiTestCase):
     def test_smaller_window_shows_only_a_message(self) -> None:
         for height, width in ((MIN_HEIGHT - 1, MIN_WIDTH), (MIN_HEIGHT, MIN_WIDTH - 1)):
@@ -487,6 +789,17 @@ class MinimumSizeTest(UiTestCase):
     def test_any_size_is_drawn_without_errors(self) -> None:
         start = make_state(["pick 1111111 newer", "squash 2222222 older"], selection={0})
         events = [Key("?"), Key("q"), Key("q"), Key("a"), Key("n"), Key("end"), Key("a"), Key("y")]
+        for height in range(1, MIN_HEIGHT + 3):
+            for width in range(1, MIN_WIDTH + 3):
+                with self.subTest(height=height, width=width):
+                    result, _ = run_with(start, *events, base=BASE, height=height, width=width)
+                    self.assertIsNone(result)
+
+    def test_any_size_takes_mouse_input_without_errors(self) -> None:
+        start = commits(6, at=2, selection={1})
+        drop = [press(0), move(1), move(5), Tick(), release(5)]
+        cancel = [press(2), move(0), Tick(), Key("esc"), release(0)]
+        events = [*drop, *cancel, press(1, 0), WHEEL_DOWN, Key("a"), Key("y")]
         for height in range(1, MIN_HEIGHT + 3):
             for width in range(1, MIN_WIDTH + 3):
                 with self.subTest(height=height, width=width):
