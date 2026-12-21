@@ -104,7 +104,22 @@ COMMANDS: dict[str, Callable[[State], State]] = {
 MESSAGE_KEYS = {"C": Action.FIXUP_KEEP_MESSAGE, "c": Action.FIXUP_EDIT_MESSAGE}
 
 # The keys that insert command lines written in git's editor, with the command each inserts
-INSERT_KEYS = {"x": Command.EXEC}
+INSERT_KEYS = {
+    "x": Command.EXEC,
+    "l": Command.LABEL,
+    "t": Command.RESET,
+    "m": Command.MERGE,
+    "u": Command.UPDATE_REF,
+}
+
+# What follows each command word, as git's todo help describes it
+COMMAND_USAGE = {
+    Command.EXEC: "<command>",
+    Command.LABEL: "<label>",
+    Command.RESET: "<label>",
+    Command.MERGE: "[-C <commit> | -c <commit>] <label> [# <oneline>]",
+    Command.UPDATE_REF: "<ref>",
+}
 
 # Keys and what they do, as the help screen lists them
 HELP: list[tuple[str, str]] = [
@@ -126,8 +141,9 @@ HELP: list[tuple[str, str]] = [
     ("Enter, double-click", "In a message prompt, keep the message of the highlighted commit"),
     ("Ctrl+Z / Esc", "In a message prompt, step back / cancel"),
     ("d", "Set drop, or delete a line that isn't a commit"),
-    ("b / x", "Insert a break / exec lines after the highlighted line"),
-    ("Enter on exec", "Edit the line in git's editor"),
+    ("b", "Insert a break after the highlighted line"),
+    ("x l t m u", "Insert exec, label, reset, merge, update-ref lines after the highlight"),
+    ("Enter on a command", "Edit an exec, label, reset, merge or update-ref line in git's editor"),
     (f"Enter, {RIGHT_ARROW}", "Show the highlighted commit with git show"),
     ("Ctrl+Z / Ctrl+Y", "Undo / redo"),
     ("?", "Show this help"),
@@ -247,7 +263,8 @@ def highlighted_line(state: State) -> Line | None:
 def item_file_text(command: Command, texts: Sequence[str], comment: str) -> str:
     """The text of the file in which the user writes texts for command lines in git's editor"""
     header = (
-        f"{comment} Each line that isn't empty becomes a {command} line of its own.\n"
+        f"{comment} Each line that isn't empty becomes its own {command} line:\n"
+        f"{comment}     {command} {COMMAND_USAGE[command]}\n"
         f"{comment} Lines starting with {comment} are ignored and an empty file cancels.\n"
     )
     return header + "".join(f"{text}\n" for text in texts)

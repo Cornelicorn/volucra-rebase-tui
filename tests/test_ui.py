@@ -486,6 +486,24 @@ def execs(*texts: str) -> list[CommandLine]:
     return [CommandLine(Command.EXEC, text) for text in texts]
 
 
+# The keys from the plan that insert command lines, with the command each inserts
+INSERTS = {
+    "x": Command.EXEC,
+    "l": Command.LABEL,
+    "t": Command.RESET,
+    "m": Command.MERGE,
+    "u": Command.UPDATE_REF,
+}
+# What follows each command word, as git writes it
+COMMAND_TEXTS = {
+    Command.EXEC: "make test",
+    Command.LABEL: "onto",
+    Command.RESET: "onto",
+    Command.MERGE: "-C 3333333 topic # Merge branch 'topic'",
+    Command.UPDATE_REF: "refs/heads/topic",
+}
+
+
 class ItemFileTest(unittest.TestCase):
     def test_comment_on_top_then_one_text_per_line(self) -> None:
         text = item_file_text(Command.EXEC, ["make", "make test"], ";")
@@ -507,6 +525,20 @@ class ItemFileTest(unittest.TestCase):
 
     def test_comments_start_with_the_comment_string(self) -> None:
         self.assertEqual(items_from_file("// ignored\n# kept\n", "//"), ["# kept"])
+
+    def test_header_shows_what_follows_the_command_word(self) -> None:
+        usages = {
+            Command.LABEL: "label <label>",
+            Command.MERGE: "merge [-C <commit> | -c <commit>] <label>",
+            Command.UPDATE_REF: "update-ref <ref>",
+        }
+        for command, usage in usages.items():
+            with self.subTest(command=command):
+                self.assertIn(usage, item_file_text(command, [], "#"))
+
+    def test_merge_keeps_its_oneline_comment(self) -> None:
+        text = COMMAND_TEXTS[Command.MERGE]
+        self.assertEqual(items_from_file(item_file_text(Command.MERGE, [text], "#"), "#"), [text])
 
 
 class InsertExecTest(UiTestCase):
@@ -585,6 +617,25 @@ class EditExecTest(UiTestCase):
         start = make_state(self.START, at=1)
         result, _ = run_with(start, Key("enter"), Edit("make lint\nmake test"), Key("ctrl+z"), Key("q"))
         self.assertEqual(result, start)
+
+
+class CommandKindsTest(UiTestCase):
+    def test_each_key_inserts_its_command(self) -> None:
+        start = commits(3, at=1)
+        for name, command in INSERTS.items():
+            with self.subTest(key=name):
+                text = COMMAND_TEXTS[command]
+                result, terminal = run_with(start, Key(name), Edit(f"{text}\n"), Key("q"))
+                self.assertEqual(result, model.insert_after(start, [CommandLine(command, text)]))
+                self.assertEqual(terminal.edited, [item_file_text(command, [], "#")])
+
+    def test_enter_edits_every_command_line(self) -> None:
+        for command, text in COMMAND_TEXTS.items():
+            with self.subTest(command=command):
+                start = make_state(["pick 1111111 newer", f"{command} {text}", "pick 2222222 older"], at=1)
+                result, terminal = run_with(start, Key("enter"), Edit("changed\n"), Key("q"))
+                self.assertEqual(terminal.edited, [item_file_text(command, [text], "#")])
+                self.assertEqual(result, model.replace_line(start, 1, [CommandLine(command, "changed")]))
 
 
 class PagerEnvironmentTest(unittest.TestCase):
