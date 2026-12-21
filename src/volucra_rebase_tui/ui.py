@@ -52,6 +52,14 @@ from .terminal import Key, Mouse, MouseKind, Terminal, Tick
 LONGEST_ACTION = max(len(name) for name in [*Action, *Command])
 GUTTER_WIDTH = 2
 SHORT_HASH = 7
+# Author dates look like 31-12-2026
+DATE_WIDTH = 10
+# The author column only takes room that the subject doesn't need for git's guideline of 50 characters
+PREFERRED_SUBJECT_WIDTH = 50
+# In narrow windows, author names keep at least this many columns
+MIN_AUTHOR_WIDTH = 8
+# Author and date only show when this much room stays for the subject
+MIN_SUBJECT_WIDTH = 20
 
 # The gutter, the action column and a short hash
 MIN_WIDTH = GUTTER_WIDTH + LONGEST_ACTION + 1 + SHORT_HASH
@@ -65,6 +73,7 @@ SEPARATOR = "\N{MIDDLE DOT}"
 UP_ARROW = "\N{UPWARDS ARROW}"
 DOWN_ARROW = "\N{DOWNWARDS ARROW}"
 RIGHT_ARROW = "\N{RIGHTWARDS ARROW}"
+ELLIPSIS = "\N{HORIZONTAL ELLIPSIS}"
 
 # Milliseconds between two steps of auto-scroll during a drag
 SCROLL_INTERVAL = 50
@@ -184,6 +193,16 @@ class Base:
 
 
 @dataclass(frozen=True)
+class CommitInfo:
+    """What git log tells about a commit"""
+
+    author: str
+    # The author date as DD-MM-YYYY
+    date: str
+    subject: str
+
+
+@dataclass(frozen=True)
 class Settings:
     """What the tool takes from git besides the todo list and the base"""
 
@@ -228,14 +247,43 @@ def selected_attributes() -> int:
     return curses.color_pair(SELECTED) if curses.has_colors() else curses.A_BOLD
 
 
-def row_text(line: TodoLine) -> str:
-    """Return the text to be rendered for 'line'"""
+def author_column_width(commits: Mapping[str, CommitInfo], width: int) -> int | None:
+    """The width of the author column on a screen width wide, or None if author and date don't fit"""
+    if not commits:
+        return None
+    longest = max(len(info.author) for info in commits.values())
+    # What the other columns leave for the author, the space after it and the subject
+    room = width - (GUTTER_WIDTH + LONGEST_ACTION + 1 + SHORT_HASH + 1 + DATE_WIDTH + 1)
+    author_width = min(longest, max(MIN_AUTHOR_WIDTH, room - 1 - PREFERRED_SUBJECT_WIDTH))
+    return author_width if room - 1 - author_width >= MIN_SUBJECT_WIDTH else None
+
+
+def fit(text: str, width: int) -> str:
+    """text cut off with an ellipsis or padded with spaces to width"""
+    if len(text) > width:
+        return text[: width - 1] + ELLIPSIS
+    return text.ljust(width)
+
+
+def commit_text(
+    label: str, commit: str, info: CommitInfo | None, subject: str, author_width: int | None
+) -> str:
+    """The columns for commit with label as its action, and author and date if author_width is given"""
+    columns = [f"{label:<{LONGEST_ACTION}}", f"{commit[:SHORT_HASH]:<{SHORT_HASH}}"]
+    if author_width is not None:
+        author, date = ("", "") if info is None else (info.author, info.date)
+        columns += [fit(author, author_width), f"{date:<{DATE_WIDTH}}"]
+    return " ".join([*columns, subject])
+
+
+def row_text(line: TodoLine, commits: Mapping[str, CommitInfo], author_width: int | None) -> str:
+    """Return the text to be rendered for 'line', with author and date if author_width is given"""
     match line:
         case CommitLine():
-            action = line.action
-            commit = line.commit
-            subject = line.text.removeprefix("#").lstrip()
-            return f"{action.value:<{LONGEST_ACTION}} {commit[:SHORT_HASH]} {subject}"
+            info = commits.get(line.commit)
+            # git log has the whole subject, whatever rebase.instructionFormat put into the todo file
+            subject = line.text.removeprefix("#").lstrip() if info is None else info.subject
+            return commit_text(line.action.value, line.commit, info, subject, author_width)
         case CommandLine():
             command = line.command
             text = line.text
@@ -393,6 +441,7 @@ def draw(
     offset: int,
     message: str,
     base: Base | None,
+    commits: Mapping[str, CommitInfo],
     focus: tuple[int, ...] | None = None,
 ) -> None:
     """Present state on screen, with the lines outside focus dimmed if focus is given"""
@@ -402,6 +451,7 @@ def draw(
     screen.erase()
     height, width = screen.getmaxyx()
     rows = height - 1
+    author_width = author_column_width(commits, width)
     for row, line in enumerate(state.lines[offset : offset + rows]):
         attributes = 0
         if state.highlight == line.id:
@@ -411,17 +461,13 @@ def draw(
         if line.id in state.selection:
             attributes |= selected_attributes()
             screen.addnstr(row, 0, SELECTION_MARK, GUTTER_WIDTH, selected_attributes())
-        text = row_text(line.todo).ljust(width - GUTTER_WIDTH)
+        text = row_text(line.todo, commits, author_width).ljust(width - GUTTER_WIDTH)
         screen.addnstr(row, GUTTER_WIDTH, text, width - GUTTER_WIDTH, attributes)
     # Draw a base dimmed if given and it should be shown with the current offset.
     if base is not None and 0 <= (base_row := (len(state.lines) - offset)) < rows:
-        screen.addnstr(
-            base_row,
-            GUTTER_WIDTH,
-            f"{base.label:<{LONGEST_ACTION}} {base.commit[:SHORT_HASH]} {base.subject}",
-            width - GUTTER_WIDTH,
-            curses.A_DIM,
-        )
+        info = commits.get(base.commit)
+        text = commit_text(base.label, base.commit, info, base.subject, author_width)
+        screen.addnstr(base_row, GUTTER_WIDTH, text, width - GUTTER_WIDTH, curses.A_DIM)
     draw_status_line(screen, state, message)
     screen.refresh()
 
@@ -455,10 +501,17 @@ def show_help(terminal: Terminal) -> None:
                 pass
 
 
-def confirm(terminal: Terminal, state: State, offset: int, question: str, base: Base | None) -> bool:
+def confirm(
+    terminal: Terminal,
+    state: State,
+    offset: int,
+    question: str,
+    base: Base | None,
+    commits: Mapping[str, CommitInfo],
+) -> bool:
     """Whether the user answers question with yes"""
     while True:
-        draw(terminal.screen, state, offset, question, base)
+        draw(terminal.screen, state, offset, question, base, commits)
         match terminal.read_event():
             case Key("y"):
                 return True
@@ -475,7 +528,9 @@ def prompt_question(prompt: Prompt) -> str:
     return f"Keep which message{progress}? Enter chooses, Esc cancels"
 
 
-def run_prompt(terminal: Terminal, prompt: Prompt, offset: int, base: Base | None) -> State | None:
+def run_prompt(
+    terminal: Terminal, prompt: Prompt, offset: int, base: Base | None, commits: Mapping[str, CommitInfo]
+) -> State | None:
     """The state once the user has answered prompt and the ones after it, or None if the user cancels"""
     click: Click | None = None
     while True:
@@ -483,7 +538,8 @@ def run_prompt(terminal: Terminal, prompt: Prompt, offset: int, base: Base | Non
         shown = replace(prompt.state, highlight=prompt.highlight)
         rows = terminal.screen.getmaxyx()[0] - 1
         offset = view_offset(offset, shown, rows, base)
-        draw(terminal.screen, shown, offset, prompt_question(prompt), base, prompt.chain.members)
+        question = prompt_question(prompt)
+        draw(terminal.screen, shown, offset, question, base, commits, prompt.chain.members)
         choose = False
         match terminal.read_event():
             case Key("up") | Key("k") | Mouse(MouseKind.WHEEL_UP, _, _):
@@ -520,7 +576,13 @@ def run_prompt(terminal: Terminal, prompt: Prompt, offset: int, base: Base | Non
             prompt = result
 
 
-def run(terminal: Terminal, state: State, base: Base | None, settings: Settings) -> State | None:
+def run(
+    terminal: Terminal,
+    state: State,
+    base: Base | None,
+    commits: Mapping[str, CommitInfo],
+    settings: Settings,
+) -> State | None:
     """The state after the user has edited state, or None if the user aborts"""
     history = History(state)
 
@@ -547,7 +609,7 @@ def run(terminal: Terminal, state: State, base: Base | None, settings: Settings)
                 timeout = SCROLL_INTERVAL
         else:
             offset = view_offset(offset, state, rows, base)
-        draw(terminal.screen, shown, offset, message, base)
+        draw(terminal.screen, shown, offset, message, base, commits)
         event = terminal.read_event(timeout)
         message = ""
         match event:
@@ -577,7 +639,7 @@ def run(terminal: Terminal, state: State, base: Base | None, settings: Settings)
                 if message is None:
                     return state
             case Key("a") | Key("ctrl+c"):
-                if confirm(terminal, state, offset, "Abort the rebase? y/n", base):
+                if confirm(terminal, state, offset, "Abort the rebase? y/n", base, commits):
                     return None
             case Key("?"):
                 show_help(terminal)
@@ -613,7 +675,7 @@ def run(terminal: Terminal, state: State, base: Base | None, settings: Settings)
             case Key(name) if name in MESSAGE_KEYS:
                 result = start_message(state, MESSAGE_KEYS[name])
                 if isinstance(result, Prompt):
-                    result = run_prompt(terminal, result, offset, base)
+                    result = run_prompt(terminal, result, offset, base, commits)
                 # The whole operation is one undo step
                 if result is not None:
                     history.apply(result)

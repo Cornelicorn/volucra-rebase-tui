@@ -1,18 +1,30 @@
 import contextlib
 import io
+import os
+import shutil
+import subprocess
 import tempfile
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Self
+from typing import ClassVar, Self
 from unittest.mock import patch
 
 from volucra_rebase_tui import model
-from volucra_rebase_tui.cli import get_abbreviation, get_base, get_comment_string, get_editor, git_log, main
+from volucra_rebase_tui.cli import (
+    call_git,
+    get_abbreviation,
+    get_base,
+    get_comment_string,
+    get_commit_info,
+    get_editor,
+    git_log,
+    main,
+)
 from volucra_rebase_tui.model import State
 from volucra_rebase_tui.rebase_todo import Action
 from volucra_rebase_tui.terminal import Terminal
-from volucra_rebase_tui.ui import Base, Settings
+from volucra_rebase_tui.ui import Base, CommitInfo, Settings
 
 FULL_HASH = "0123456789abcdef0123456789abcdef01234567"
 
@@ -118,6 +130,70 @@ class GitLogTest(CliTestCase):
         self.assertIsNone(git_log("HEAD"))
 
 
+@unittest.skipUnless(shutil.which("git"), "needs git")
+class CommitInfoTest(unittest.TestCase):
+    """get_commit_info against a real git repository."""
+
+    def setUp(self) -> None:
+        self.enterContext(contextlib.chdir(self.enterContext(tempfile.TemporaryDirectory())))
+        # The user's git config mustn't change the output
+        self.enterContext(
+            patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        )
+        subprocess.run(["git", "init", "--quiet"], check=True)
+
+    def commit(self, subject: str, author: str, date: str) -> str:
+        """Commit with subject by author at date, given in ISO 8601, and return the full hash."""
+        email = f"{author.split()[0].lower()}@example.com"
+        identity = {"GIT_AUTHOR_NAME": author, "GIT_AUTHOR_EMAIL": email, "GIT_AUTHOR_DATE": date}
+        committer = {"GIT_COMMITTER_NAME": "Committer", "GIT_COMMITTER_EMAIL": "committer@example.com"}
+        subprocess.run(
+            ["git", "commit", "--allow-empty", "--quiet", f"--message={subject}"],
+            env={**os.environ, **identity, **committer},
+            check=True,
+        )
+        full_hash = call_git("rev-parse", "HEAD")
+        assert full_hash is not None
+        return full_hash
+
+    def test_author_date_and_subject_by_abbreviated_hash(self) -> None:
+        first = self.commit("Add the parser", "Ada Lovelace", "2025-12-10T23:30:00+01:00")
+        second = self.commit("Fix the parser, again", "Grace Hopper", "2026-01-02T08:00:00-05:00")
+        self.assertEqual(
+            get_commit_info([first[:7], second[:12], second]),
+            {
+                first[:7]: CommitInfo("Ada Lovelace", "10-12-2025", "Add the parser"),
+                second[:12]: CommitInfo("Grace Hopper", "02-01-2026", "Fix the parser, again"),
+                second: CommitInfo("Grace Hopper", "02-01-2026", "Fix the parser, again"),
+            },
+        )
+
+    def test_unknown_commits_are_left_out(self) -> None:
+        known = self.commit("Add the parser", "Ada Lovelace", "2025-12-10T12:00:00+01:00")
+        info = get_commit_info(["deadbee", known[:7], "not-a-commit"])
+        self.assertEqual(list(info), [known[:7]])
+
+    def test_names_go_through_the_mailmap(self) -> None:
+        known = self.commit("Add the parser", "Ada Byron", "2025-12-10T12:00:00+01:00")
+        Path(".mailmap").write_text("Ada Lovelace <ada@example.com>\n")
+        self.assertEqual(get_commit_info([known])[known].author, "Ada Lovelace")
+
+    def test_revisions_are_never_options(self) -> None:
+        self.commit("Add the parser", "Ada Lovelace", "2025-12-10T12:00:00+01:00")
+        self.assertEqual(get_commit_info(["--output=written"]), {})
+        self.assertFalse(Path("written").exists())
+
+    def test_no_revisions(self) -> None:
+        self.commit("Add the parser", "Ada Lovelace", "2025-12-10T12:00:00+01:00")
+        self.assertEqual(get_commit_info([]), {})
+
+    def test_lines_that_git_config_adds_are_skipped(self) -> None:
+        output = f"gpg: Signature made somewhere\n{FULL_HASH}\0Ada Lovelace\x0010-12-2025\0Subject"
+        with patch("volucra_rebase_tui.cli.call_git", return_value=output):
+            info = get_commit_info([FULL_HASH[:7]])
+        self.assertEqual(info, {FULL_HASH[:7]: CommitInfo("Ada Lovelace", "10-12-2025", "Subject")})
+
+
 class GitConfigTest(CliTestCase):
     def test_comment_string(self) -> None:
         cases = [
@@ -150,22 +226,36 @@ class GitConfigTest(CliTestCase):
 
 
 class MainTest(CliTestCase):
+    # What the fake get_commit_info answers
+    COMMITS: ClassVar = {"1111111": CommitInfo("Ada Lovelace", "10-12-2025", "Older")}
+
     def setUp(self) -> None:
         super().setUp()
         self.todo_file.write_text("pick 1111111 older\npick 2222222 newer\n")
         self.enterContext(patch("sys.argv", ["volucra-rebase-tui", str(self.todo_file)]))
         self.attach_tty = self.enterContext(patch("volucra_rebase_tui.cli.attach_tty"))
         self.enterContext(patch("volucra_rebase_tui.cli.Terminal", FakeTerminal))
-        self.received: list[tuple[State, Base | None, Settings]] = []
+        self.revisions: list[list[str]] = []
+        self.enterContext(patch("volucra_rebase_tui.cli.get_commit_info", self.fake_commit_info))
+        self.received: list[tuple[State, Base | None, Mapping[str, CommitInfo], Settings]] = []
+
+    def fake_commit_info(self, revisions: Sequence[str]) -> dict[str, CommitInfo]:
+        """Keep revisions and answer with COMMITS."""
+        self.revisions.append(list(revisions))
+        return self.COMMITS
 
     def run_returning(self, edit: Callable[[State], State | None]) -> None:
         """Let the UI answer with edit applied to the state it gets."""
 
         def fake_run(
-            terminal: Terminal, state: State, base: Base | None, settings: Settings
+            terminal: Terminal,
+            state: State,
+            base: Base | None,
+            commits: Mapping[str, CommitInfo],
+            settings: Settings,
         ) -> State | None:
             self.assertIsInstance(terminal, FakeTerminal)
-            self.received.append((state, base, settings))
+            self.received.append((state, base, commits, settings))
             return edit(state)
 
         self.enterContext(patch("volucra_rebase_tui.cli.run", fake_run))
@@ -195,6 +285,21 @@ class MainTest(CliTestCase):
         main()
         self.assertEqual(self.received[0][1], Base("onto", FULL_HASH, "Base subject"))
 
+    def test_passes_the_commit_info_of_the_list_and_the_base_to_the_ui(self) -> None:
+        self.todo_file.write_text("pick 1111111 older\nexec make\nfixup -C 2222222 newer\n")
+        self.touch("onto", "0000000\n")
+        self.use_git(FakeGit(commits={"0000000": f"{FULL_HASH} Base subject"}))
+        self.run_returning(lambda state: state)
+        main()
+        self.assertEqual(self.revisions, [["1111111", "2222222", FULL_HASH]])
+        self.assertEqual(self.received[0][2], self.COMMITS)
+
+    def test_without_a_base_only_the_list_needs_commit_info(self) -> None:
+        self.use_git(FakeGit())
+        self.run_returning(lambda state: state)
+        main()
+        self.assertEqual(self.revisions, [["1111111", "2222222"]])
+
     def test_passes_the_comment_string_the_abbreviation_and_the_editor_to_the_ui(self) -> None:
         self.todo_file.write_text("; a comment\npick 1111111 older\n")
         self.run_returning(lambda state: state)
@@ -204,7 +309,7 @@ class MainTest(CliTestCase):
                 self.use_git(FakeGit(config, variables={"GIT_EDITOR": "nano"}))
                 self.received.clear()
                 main()
-                state, _, settings = self.received[0]
+                state, _, _, settings = self.received[0]
                 self.assertEqual(len(state.lines), 1)
                 self.assertEqual(settings, Settings(";", abbreviate, "nano", todo_help=""))
 
@@ -214,7 +319,7 @@ class MainTest(CliTestCase):
         self.use_git(FakeGit({"core.commentChar": ";"}))
         self.run_returning(lambda state: state)
         main()
-        self.assertEqual(self.received[0][2].todo_help, todo_help)
+        self.assertEqual(self.received[0][3].todo_help, todo_help)
 
     def test_connects_the_terminal_before_starting_the_ui(self) -> None:
         self.use_git(FakeGit())

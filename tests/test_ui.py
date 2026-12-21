@@ -17,6 +17,7 @@ from volucra_rebase_tui.rebase_todo import (
     CommandLine,
     CommitHash,
     CommitLine,
+    TodoLine,
     UnknownLine,
     format_todo,
     parse_todo,
@@ -24,6 +25,7 @@ from volucra_rebase_tui.rebase_todo import (
 from volucra_rebase_tui.terminal import Event, Key, Mouse, MouseKind, Resize, Terminal, Tick, Unknown
 from volucra_rebase_tui.ui import (
     DOUBLE_CLICK_INTERVAL,
+    ELLIPSIS,
     GUTTER_WIDTH,
     HELP,
     MIN_HEIGHT,
@@ -31,7 +33,9 @@ from volucra_rebase_tui.ui import (
     SCROLL_INTERVAL,
     TOO_SMALL,
     Base,
+    CommitInfo,
     Settings,
+    author_column_width,
     autoscroll_offset,
     drop_position,
     item_file_text,
@@ -241,12 +245,15 @@ class FakeTerminal:
 
 # git's comment string, full command words, an editor that is only a name and no help from git
 SETTINGS = Settings("#", False, "edit", todo_help="")
+# Commit info as from a failed git log call
+NO_COMMITS: Mapping[str, CommitInfo] = {}
 
 
 def run_with(
     state: State,
     *events: Event | Size | Pause | Edit,
     base: Base | None = None,
+    commits: Mapping[str, CommitInfo] = NO_COMMITS,
     height: int = 12,
     width: int = 100,
     settings: Settings = SETTINGS,
@@ -254,7 +261,7 @@ def run_with(
     """What run returns for state after events, and the fake terminal it ran on."""
     terminal = FakeTerminal(events, height, width)
     with patch("volucra_rebase_tui.ui.monotonic", lambda: terminal.clock):
-        return run(cast("Terminal", terminal), state, base, settings), terminal
+        return run(cast("Terminal", terminal), state, base, commits, settings), terminal
 
 
 class UiTestCase(unittest.TestCase):
@@ -263,9 +270,18 @@ class UiTestCase(unittest.TestCase):
         self.enterContext(patch("curses.has_colors", return_value=False))
 
 
+def plain_text(line: TodoLine) -> str:
+    """The row text of line without commit info."""
+    return row_text(line, NO_COMMITS, None)
+
+
+# What git log says about the commit 0123456789
+ADA: Mapping[str, CommitInfo] = {"0123456789": CommitInfo("Ada Lovelace", "10-12-2025", "Add the parser")}
+
+
 class RowTextTest(unittest.TestCase):
     def test_commit_shows_action_short_hash_and_subject(self) -> None:
-        text = row_text(CommitLine(Action.REWORD, CommitHash("0123456789abcdef"), "Fix the parser"))
+        text = plain_text(CommitLine(Action.REWORD, CommitHash("0123456789abcdef"), "Fix the parser"))
         self.assertTrue(text.startswith("reword"))
         self.assertIn("0123456 Fix the parser", text)
         self.assertNotIn("01234567", text)
@@ -273,32 +289,135 @@ class RowTextTest(unittest.TestCase):
     def test_fixup_flags_show_as_their_own_actions(self) -> None:
         for action in (Action.FIXUP_KEEP_MESSAGE, Action.FIXUP_EDIT_MESSAGE):
             with self.subTest(action=action):
-                text = row_text(CommitLine(action, CommitHash("0123456789"), "Subject"))
+                text = plain_text(CommitLine(action, CommitHash("0123456789"), "Subject"))
                 self.assertTrue(text.startswith(action.value))
 
     def test_hashes_line_up_whatever_the_action(self) -> None:
         columns = {
-            row_text(CommitLine(action, CommitHash("0123456789"), "Subject")).index("0123456")
+            plain_text(CommitLine(action, CommitHash("0123456789"), "Subject")).index("0123456")
             for action in Action
         }
         self.assertEqual(len(columns), 1)
 
     def test_command_text_starts_in_the_hash_column(self) -> None:
-        hash_column = row_text(CommitLine(Action.PICK, CommitHash("0123456789"), "Subject")).index("0123456")
+        hash_column = plain_text(CommitLine(Action.PICK, CommitHash("0123456789"), "Subject")).index(
+            "0123456"
+        )
         for command in Command:
             with self.subTest(command=command):
-                text = row_text(CommandLine(command, "argument"))
+                text = row_text(CommandLine(command, "argument"), ADA, 12)
                 self.assertTrue(text.startswith(command.value))
                 self.assertEqual(text.index("argument"), hash_column)
 
     def test_comment_marker_before_the_subject_is_left_out(self) -> None:
         # git writes "pick <hash> # <subject>" with some rebase.instructionFormat settings
-        text = row_text(CommitLine(Action.PICK, CommitHash("0123456789"), "# Fix the parser"))
+        text = plain_text(CommitLine(Action.PICK, CommitHash("0123456789"), "# Fix the parser"))
         self.assertIn("0123456 Fix the parser", text)
 
     def test_break_and_unknown_lines_show_as_written(self) -> None:
-        self.assertEqual(row_text(BreakLine()), "break")
-        self.assertEqual(row_text(UnknownLine("frobnicate x y")), "frobnicate x y")
+        self.assertEqual(row_text(BreakLine(), ADA, 12), "break")
+        self.assertEqual(row_text(UnknownLine("frobnicate x y"), ADA, 12), "frobnicate x y")
+
+    def test_author_and_date_stand_between_hash_and_subject(self) -> None:
+        line = CommitLine(Action.PICK, CommitHash("0123456789"), "Add the parser")
+        self.assertEqual(
+            row_text(line, ADA, 14), "pick       0123456 Ada Lovelace   10-12-2025 Add the parser"
+        )
+
+    def test_subject_comes_from_git_log(self) -> None:
+        # rebase.instructionFormat can put other text into the todo file
+        line = CommitLine(Action.PICK, CommitHash("0123456789"), "# [Ada] Add the pa")
+        self.assertTrue(row_text(line, ADA, 12).endswith(" Add the parser"))
+        self.assertTrue(row_text(line, ADA, None).endswith("0123456 Add the parser"))
+
+    def test_long_author_is_cut_off_with_an_ellipsis(self) -> None:
+        line = CommitLine(Action.PICK, CommitHash("0123456789"), "Add the parser")
+        self.assertIn(f" Ada Lov{ELLIPSIS} 10-12-2025 ", row_text(line, ADA, 8))
+
+    def test_commit_without_info_keeps_the_subject_column(self) -> None:
+        known = row_text(CommitLine(Action.PICK, CommitHash("0123456789"), "Add the parser"), ADA, 12)
+        unknown = row_text(CommitLine(Action.DROP, CommitHash("abc"), "# Fix the parser"), ADA, 12)
+        self.assertEqual(unknown.index("Fix the parser"), known.index("Add the parser"))
+
+
+# A commit by an author with a 38 characters long name
+LONG_NAME: Mapping[str, CommitInfo] = {
+    "0123456789": CommitInfo("Augusta Ada King, Countess of Lovelace", "10-12-2025", "Add the parser")
+}
+
+
+class AuthorColumnTest(unittest.TestCase):
+    def test_longest_author_sets_the_width(self) -> None:
+        commits = {
+            "1111111": CommitInfo("Ada Lovelace", "10-12-2025", "First"),
+            "2222222": CommitInfo("Grace Hopper", "11-12-2025", "Second"),
+            "3333333": CommitInfo("Alan", "12-12-2025", "Third"),
+        }
+        self.assertEqual(author_column_width(commits, 100), len("Ada Lovelace"))
+
+    # In these tests, gutter, action, hash and date take 32 columns, with a space after each column.
+    # The author column and its space come next, and the subject takes the rest.
+
+    def test_wide_window_shows_whole_names(self) -> None:
+        self.assertEqual(author_column_width(LONG_NAME, 32 + 38 + 1 + 50), 38)
+        self.assertEqual(author_column_width(LONG_NAME, 200), 38)
+
+    def test_author_gives_way_to_the_first_50_columns_of_the_subject(self) -> None:
+        self.assertEqual(author_column_width(LONG_NAME, 32 + 37 + 1 + 50), 37)
+        self.assertEqual(author_column_width(LONG_NAME, 32 + 9 + 1 + 50), 9)
+
+    def test_narrow_window_keeps_8_columns_for_the_author(self) -> None:
+        self.assertEqual(author_column_width(LONG_NAME, 32 + 8 + 1 + 50), 8)
+        self.assertEqual(author_column_width(LONG_NAME, 80), 8)
+
+    def test_no_author_and_date_without_commit_info(self) -> None:
+        self.assertIsNone(author_column_width(NO_COMMITS, 100))
+
+    def test_no_author_and_date_once_the_subject_gets_too_little_room(self) -> None:
+        self.assertEqual(author_column_width(LONG_NAME, 32 + 8 + 1 + 20), 8)
+        self.assertIsNone(author_column_width(LONG_NAME, 32 + 8 + 1 + 19))
+        short_name = {"1111111": CommitInfo("Ada", "10-12-2025", "First")}
+        self.assertEqual(author_column_width(short_name, 32 + 3 + 1 + 20), 3)
+        self.assertIsNone(author_column_width(short_name, 32 + 3 + 1 + 19))
+
+
+class CommitColumnsTest(UiTestCase):
+    START = ("pick 0123456789 Add the parser", "pick 1111111 Unknown to git")
+
+    def test_lines_show_author_and_date(self) -> None:
+        _, terminal = run_with(make_state(self.START), Key("q"), commits=ADA)
+        rows = terminal.seen[0].rows
+        self.assertIn("0123456 Ada Lovelace 10-12-2025 Add the parser", rows[0])
+        self.assertEqual(rows[1].index("Unknown to git"), rows[0].index("Add the parser"))
+
+    def test_base_line_shows_author_and_date(self) -> None:
+        commits = {**ADA, BASE.commit: CommitInfo("Grace Hopper", "01-12-2025", "Ignored")}
+        _, terminal = run_with(make_state(self.START), Key("q"), base=BASE, commits=commits)
+        rows = terminal.seen[0].rows
+        self.assertIn("onto       9876543 Grace Hopper 01-12-2025 Base subject", rows[2])
+
+    def test_author_column_follows_the_window_width(self) -> None:
+        events = [Size(12, 90), Key("q")]
+        _, terminal = run_with(make_state(self.START), *events, commits=LONG_NAME, width=140)
+        wide, narrow = terminal.seen[0].rows[0], terminal.seen[1].rows[0]
+        self.assertIn(" Augusta Ada King, Countess of Lovelace 10-12-2025 Add the parser", wide)
+        self.assertIn(f" Augusta{ELLIPSIS} 10-12-2025 Add the parser", narrow)
+
+    def test_narrow_window_leaves_out_author_and_date(self) -> None:
+        _, terminal = run_with(make_state(self.START), Key("q"), base=BASE, commits=ADA, width=50)
+        rows = terminal.seen[0].rows
+        self.assertIn("0123456 Add the parser", rows[0])
+        self.assertIn("9876543 Base subject", rows[2])
+
+    def test_prompt_and_question_show_author_and_date(self) -> None:
+        commit_info = {"0000001abcdef": CommitInfo("Ada Lovelace", "10-12-2025", "Add the parser")}
+        events = [Key("C"), Key("esc"), Key("a"), Key("n"), Key("q")]
+        _, terminal = run_with(commits(6, selection={1, 2}), *events, commits=commit_info)
+        prompt, question = terminal.seen[1], terminal.seen[3]
+        self.assertIn("Keep which message", prompt.rows[-1])
+        self.assertIn("Abort", question.rows[-1])
+        for shown in (prompt, question):
+            self.assertIn("Ada Lovelace", shown.rows[1])
 
 
 class ScrollOffsetTest(unittest.TestCase):

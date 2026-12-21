@@ -1,11 +1,12 @@
 import argparse
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 
 from .model import State
-from .rebase_todo import format_todo, parse_help, parse_todo
+from .rebase_todo import CommitLine, format_todo, parse_help, parse_todo
 from .terminal import Terminal, attach_tty, show_events
-from .ui import Base, Settings, run
+from .ui import Base, CommitInfo, Settings, run
 
 
 def call_git(*args: str) -> str | None:
@@ -58,6 +59,40 @@ def git_log(commit: str) -> tuple[str, str] | None:
         return None
     commit, _, subject = git_output.partition(" ")
     return commit, subject
+
+
+def get_commit_info(revisions: Sequence[str]) -> dict[str, CommitInfo]:
+    """Fetch author, date and subject of the commits named by revisions, keyed by revision"""
+    output = call_git(
+        "log",
+        "--no-walk",
+        # One unknown commit mustn't cost the information about all others
+        "--ignore-missing",
+        # Signatures would show up between the lines
+        "--no-show-signature",
+        # %aN is the name after .mailmap, as git log shows it
+        "--format=%H%x00%aN%x00%ad%x00%s",
+        "--date=format:%d-%m-%Y",
+        "--end-of-options",
+        *revisions,
+    )
+    if output is None:
+        return {}
+    info_by_hash: dict[str, CommitInfo] = {}
+    for line in output.splitlines():
+        # The tool should start even if some git config adds lines of its own
+        match line.split("\0"):
+            case [full_hash, author, date, subject]:
+                info_by_hash[full_hash] = CommitInfo(author, date, subject)
+            case _:
+                pass
+    # The todo list names commits by abbreviated hashes
+    return {
+        revision: info
+        for full_hash, info in info_by_hash.items()
+        for revision in revisions
+        if full_hash.startswith(revision)
+    }
 
 
 def get_base(todo_file: Path) -> Base | None:
@@ -118,9 +153,13 @@ def main() -> int:
     todo = parse_todo(text, comment)
     abbreviate = get_abbreviation()
     base = get_base(todo_file)
+    revisions: list[str] = [line.commit for line in todo if isinstance(line, CommitLine)]
+    if base is not None:
+        revisions.append(base.commit)
+    commits = get_commit_info(revisions)
     settings = Settings(comment, abbreviate, get_editor(), parse_help(text, comment))
     with Terminal() as terminal:
-        result = run(terminal, State.from_todo(todo), base, settings)
+        result = run(terminal, State.from_todo(todo), base, commits, settings)
     if result is None:
         return 1
     todo_file.write_text(
